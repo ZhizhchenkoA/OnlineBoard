@@ -1,0 +1,76 @@
+import { spawn } from 'node:child_process';
+import { timingSafeEqual } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const schema = path.join(root, 'config/codex-review-schema.json');
+const promptFile = path.join(root, 'config/codex-review-prompt.txt');
+const token = process.env.CODEX_REVIEW_TOKEN || '';
+const enabled = process.env.CODEX_REVIEW_ENABLED === '1' && Buffer.byteLength(token) >= 24;
+let busy = false;
+const respond = (res, status, payload) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(payload)); };
+function authorized(header) {
+  const value = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : '';
+  const a = Buffer.from(value), b = Buffer.from(token);
+  return a.length === b.length && a.length > 0 && timingSafeEqual(a, b);
+}
+async function body(req) {
+  let size = 0; const chunks = [];
+  for await (const chunk of req) { size += chunk.length; if (size > 6 * 1024 * 1024) throw new Error('too_large'); chunks.push(chunk); }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+function validate(value) {
+  if (!value || typeof value.summary !== 'string' || !Array.isArray(value.findings) || value.findings.length > 20 || value.summary.length > 4000) throw new Error('invalid_response');
+  for (const f of value.findings) {
+    if (!f || typeof f.message !== 'string' || !f.message.trim() || f.message.length > 2000 || ![f.x, f.y, f.width, f.height].every(Number.isFinite) || f.x < 0 || f.y < 0 || f.width <= 0 || f.height <= 0 || f.x + f.width > 1.001 || f.y + f.height > 1.001) throw new Error('invalid_response');
+    f.width = Math.min(f.width, 1 - f.x); f.height = Math.min(f.height, 1 - f.y);
+  }
+  return value;
+}
+async function runCodex(image, signal) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'board-review-'));
+  const imagePath = path.join(directory, 'page.png'); const output = path.join(directory, 'result.json');
+  try {
+    await writeFile(imagePath, image, { mode: 0o600 });
+    const prompt = await readFile(promptFile, 'utf8');
+    const args = ['exec', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '-s', 'read-only', '-c', 'approval_policy="never"', '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'apps', '--disable', 'plugins', '--disable', 'multi_agent', '--output-schema', schema, '-o', output, '-i', imagePath, '--', prompt];
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: directory, stdio: ['ignore', 'ignore', 'ignore'] });
+      const abort = () => { child.kill('SIGKILL'); reject(new Error('cancelled')); };
+      const timeout = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('timeout')); }, 180000);
+      const cleanup = () => { clearTimeout(timeout); signal.removeEventListener('abort', abort); };
+      if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true });
+      child.once('error', error => { cleanup(); reject(error); });
+      child.once('exit', code => { cleanup(); code === 0 ? resolve() : reject(new Error('codex_failed')); });
+    });
+    return validate(JSON.parse(await readFile(output, 'utf8')));
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+export async function handleReview(req, res, pathname) {
+  if (pathname === '/api/ai/status' && req.method === 'GET') { respond(res, 200, { enabled }); return true; }
+  if (pathname !== '/api/ai/review') return false;
+  if (req.method !== 'POST') { respond(res, 405, { error: 'Метод не поддерживается' }); return true; }
+  if (!enabled) { respond(res, 503, { error: 'Проверка Codex отключена на сервере. См. README.' }); return true; }
+  if (!authorized(req.headers.authorization)) { respond(res, 401, { error: 'Неверный токен доступа к проверке' }); return true; }
+  if (busy) { respond(res, 429, { error: 'Сейчас уже выполняется другая проверка' }); return true; }
+  busy = true;
+  const controller = new AbortController();
+  const disconnected = () => { if (!res.writableEnded) controller.abort(); };
+  res.on('close', disconnected);
+  try {
+    const input = await body(req);
+    if (typeof input?.image !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(input.image)) throw new Error('invalid_image');
+    const image = Buffer.from(input.image.slice('data:image/png;base64,'.length), 'base64');
+    if (image.length > 4 * 1024 * 1024 || image.length < 8 || !image.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('invalid_image');
+    const result = await runCodex(image, controller.signal);
+    respond(res, 200, result);
+  } catch (error) {
+    const message = error?.message;
+    const status = ['invalid_image', 'too_large'].includes(message) || error instanceof SyntaxError ? 400 : 502;
+    respond(res, status, { error: status === 400 ? 'Некорректное изображение листа' : message === 'timeout' ? 'Codex не успел завершить проверку' : 'Не удалось запустить Codex или получить корректный ответ. Проверьте установку и авторизацию на сервере.' });
+  } finally { res.off('close', disconnected); busy = false; }
+  return true;
+}

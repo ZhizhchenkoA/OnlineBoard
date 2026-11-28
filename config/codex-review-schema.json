@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["x", "y", "width", "height", "message"],
+        "properties": {
+          "x": {"type": "number"}, "y": {"type": "number"},
+          "width": {"type": "number"}, "height": {"type": "number"},
+          "message": {"type": "string"}
+        }
+      }
+    }
+  }
+}

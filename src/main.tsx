@@ -1,22 +1,24 @@
 import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { jsPDF } from 'jspdf';
-import { PenLine, Eraser, Undo2, Redo2, Trash2, Download, MousePointer2, Check, CircleHelp, Type, Plus, FileJson, Upload, ImagePlus, Square, Circle, Minus, MousePointer2 as SelectIcon, Maximize2, Minimize2, Lock, Unlock } from 'lucide-react';
+import { PenLine, Eraser, Undo2, Redo2, Trash2, Download, MousePointer2, Check, CircleHelp, Type, Plus, FileJson, Upload, ImagePlus, Square, Circle, Minus, MousePointer2 as SelectIcon, Maximize2, Minimize2, Lock, Unlock, Sparkles } from 'lucide-react';
 import './style.css';
+import { Collaboration } from './collab';
 
 type Point = { x: number; y: number };
-type Stroke = { tool: 'pen' | 'eraser'; color: string; width: number; points: Point[] };
-type TextBlock = { id: string; x: number; y: number; text: string; color: string };
-type BoardObject = { id: string; kind: 'rect' | 'ellipse' | 'line' | 'image'; x: number; y: number; width: number; height: number; color: string; strokeWidth: number; rising?: boolean; src?: string };
-type Page = { id: string; strokes: Stroke[]; texts: TextBlock[]; objects?: BoardObject[] };
+export type Stroke = { id?: string; tool: 'pen' | 'eraser'; color: string; width: number; points: Point[] };
+export type TextBlock = { id: string; x: number; y: number; text: string; color: string };
+export type BoardObject = { id: string; kind: 'rect' | 'ellipse' | 'line' | 'image'; x: number; y: number; width: number; height: number; color: string; strokeWidth: number; rising?: boolean; src?: string };
+export type Page = { id: string; strokes: Stroke[]; texts: TextBlock[]; objects?: BoardObject[] };
 type DocumentData = { version: 2; format: 'A4'; width: number; height: number; pages: Page[] };
 type Snapshot = { pages: Page[]; current: string };
 type State = Snapshot & { past: Snapshot[]; future: Snapshot[] };
-type Action = { type: 'insert-object'; pageId: string; object: BoardObject } | { type: 'change'; page: Page } | { type: 'select'; id: string } | { type: 'add' } | { type: 'delete' } | { type: 'undo' } | { type: 'redo' } | { type: 'import'; pages: Page[] };
+type Action = { type: 'sync'; pages: Page[] } | { type: 'insert-object'; pageId: string; object: BoardObject } | { type: 'change'; page: Page } | { type: 'select'; id: string } | { type: 'add' } | { type: 'delete' } | { type: 'undo' } | { type: 'redo' } | { type: 'import'; pages: Page[] };
 const WIDTH = 1240, HEIGHT = 1754, TEXT_WIDTH = 360, TEXT_HEIGHT = 140, FONT_SIZE = 28;
 const STORAGE_KEY = 'onlineboard-demo-v2', OLD_KEY = 'onlineboard-demo-v1';
 const colors = ['#252936', '#ec5c57', '#f0ae3d', '#45a985', '#5678e9', '#9b6cdb'];
 const id = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const roomId = () => { const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128; const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''); return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`; };
 const newPage = (): Page => ({ id: id(), strokes: [], texts: [] });
 const validStroke = (s: any): s is Stroke => s && (s.tool === 'pen' || s.tool === 'eraser') && typeof s.color === 'string' && Number.isFinite(s.width) && s.width > 0 && Array.isArray(s.points) && s.points.length > 0 && s.points.every((p: any) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
 function parseDocument(value: unknown): Page[] | null {
@@ -53,6 +55,7 @@ function reducer(state: State, action: Action): State {
   const snapshot = (): Snapshot => ({ pages: state.pages, current: state.current });
   const commit = (pages: Page[], current: string): State => ({ pages, current, past: [...state.past, snapshot()].slice(-100), future: [] });
   switch (action.type) {
+    case 'sync': return { ...state, pages: action.pages, current: action.pages.some(p => p.id === state.current) ? state.current : action.pages[0].id };
     case 'insert-object': {
       const target = state.pages.find(p => p.id === action.pageId); if (!target) return state;
       const updated = { ...target, objects: [...(target.objects ?? []), action.object] };
@@ -132,7 +135,7 @@ async function paintPage(page: Page): Promise<HTMLCanvasElement> {
   }
   return output;
 }
-type Board = { id: string; name: string; pages: Page[] };
+export type Board = { id: string; name: string; pages: Page[] };
 type Tool = 'pen' | 'eraser' | 'text' | 'select' | 'rect' | 'ellipse' | 'line';
 const BOARDS_KEY = 'onlineboard-boards-v3';
 function readBoards(): Board[] {
@@ -153,8 +156,10 @@ function readBoards(): Board[] {
   return [{ id: id(), name: 'Моя доска', pages: readSaved() }];
 }
 
-type PageViewProps = { page: Page; index: number; count: number; selected: boolean; tool: Tool; color: string; width: number; dispatch: React.Dispatch<Action> };
-function PageView({ page, index, count, selected, tool, color, width, dispatch }: PageViewProps) {
+type ReviewFinding = { x: number; y: number; width: number; height: number; message: string };
+type PageReview = { pageId: string; fingerprint: string; summary: string; findings: ReviewFinding[] };
+type PageViewProps = { review?: PageReview; page: Page; index: number; count: number; selected: boolean; tool: Tool; color: string; width: number; dispatch: React.Dispatch<Action> };
+function PageView({ page, index, count, selected, tool, color, width, dispatch, review }: PageViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const active = useRef<Stroke | null>(null);
   const shapeStart = useRef<Point | null>(null);
@@ -182,7 +187,7 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch }
       dispatch({ type: 'change', page: { ...page, texts: [...page.texts, block] } }); return;
     }
     event.currentTarget.setPointerCapture(event.pointerId);
-    active.current = { tool, color, width: tool === 'eraser' ? width * 5 : width, points: [p] }; render(page, active.current);
+    active.current = { id: id(), tool, color, width: tool === 'eraser' ? width * 5 : width, points: [p] }; render(page, active.current);
   }
   function move(event: React.PointerEvent<HTMLCanvasElement>) {
     if (shapeStart.current && event.currentTarget.hasPointerCapture(event.pointerId) && (tool === 'rect' || tool === 'ellipse' || tool === 'line')) {
@@ -228,22 +233,45 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch }
           {chosen && <><button className="object-delete" aria-label="Удалить объект" title="Удалить объект" onPointerDown={e => e.stopPropagation()} onClick={() => { dispatch({ type: 'change', page: { ...pageRef.current, objects: (pageRef.current.objects ?? []).filter(o => o.id !== obj.id) } }); setSelectedObject(null); }}>×</button><div className="resize-handle" title="Изменить размер" onPointerDown={e => down(e, 'resize')} onPointerMove={drag} onPointerUp={end} onPointerCancel={end}/></>}
         </div>;
       })}
+      {review?.findings.map((finding, i) => <div key={i} className="ai-mark" style={{ left: `${finding.x * 100}%`, top: `${finding.y * 100}%`, width: `${finding.width * 100}%`, height: `${finding.height * 100}%` }} title={finding.message}><span>{i + 1}</span></div>)}
       {page.texts.map(block => <textarea key={`${block.id}-${block.text}`} aria-label="Текстовый блок" defaultValue={block.text} autoFocus={!block.text} placeholder="Введите текст…" style={{ left: `${block.x / WIDTH * 100}%`, top: `${block.y / HEIGHT * 100}%`, height: `${textHeight(block) / HEIGHT * 100}%`, color: block.color }} onInput={event => { const el = event.currentTarget; const boardHeight = el.parentElement?.clientHeight ?? 0; el.style.height = `${Math.min(boardHeight * (HEIGHT - block.y) / HEIGHT, Math.max(boardHeight * TEXT_HEIGHT / HEIGHT, el.scrollHeight))}px`; }} onFocus={select} onBlur={event => { const text = event.currentTarget.value; if (text !== block.text || !text.trim()) dispatch({ type: 'change', page: { ...pageRef.current, texts: pageRef.current.texts.map(t => t.id === block.id ? { ...t, text } : t).filter(t => t.text.trim()) } }); }}/>)}</div>
     <div className="board-footer"><span><span className="green-dot"/> {selected ? 'Активный лист' : `Лист ${index + 1}`}</span><span>A4 · 210 × 297 мм</span></div>
   </section>;
 }
 
-type EditorProps = { board: Board; onPagesChange: (boardId: string, pages: Page[]) => void };
-function Editor({ board, onPagesChange }: EditorProps) {
-  const [state, dispatch] = useReducer(reducer, board.pages, pages => ({ pages, current: pages[0].id, past: [], future: [] }));
+type EditorProps = { board: Board; onPagesChange: (boardId: string, pages: Page[]) => void; shared?: Collaboration; shareLink?: string };
+function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
+  const [state, dispatchRaw] = useReducer(reducer, board.pages, pages => ({ pages, current: pages[0].id, past: [], future: [] }));
+  const stateRef = useRef(state); stateRef.current = state;
+  const [, refreshHistory] = useState(0);
+  const dispatch = (action: Action) => {
+    if (!shared) { dispatchRaw(action); return; }
+    if (action.type === 'undo') { shared.undo.undo(); return; }
+    if (action.type === 'redo') { shared.undo.redo(); return; }
+    if (action.type === 'import') action = { ...action, pages: action.pages.map(p => ({ ...p, strokes: p.strokes.map(s => ({ ...s, id: s.id || id() })) })) };
+    const before = stateRef.current; const after = reducer(before, action); stateRef.current = after;
+    dispatchRaw(action);
+    if (before.pages !== after.pages) shared.apply(before.pages, after.pages);
+  };
+  useEffect(() => {
+    if (!shared) return;
+    const update = () => { const board = shared.snapshot(); if (!board) return; const action: Action = { type: 'sync', pages: board.pages }; stateRef.current = reducer(stateRef.current, action); dispatchRaw(action); };
+    const historyChanged = () => refreshHistory(n => n + 1);
+    shared.doc.on('update', update);
+    shared.undo.on('stack-item-added', historyChanged); shared.undo.on('stack-item-popped', historyChanged); shared.undo.on('stack-cleared', historyChanged);
+    update();
+    return () => { shared.doc.off('update', update); shared.undo.off('stack-item-added', historyChanged); shared.undo.off('stack-item-popped', historyChanged); shared.undo.off('stack-cleared', historyChanged); };
+  }, [shared]);
   const page = state.pages.find(p => p.id === state.current)!;
   const [tool, setTool] = useState<Tool>('pen');
   const [zoom, setZoom] = useState(100); const [zoomLocked, setZoomLocked] = useState(false);
   const changeZoom = (next: number) => { if (!zoomLocked) setZoom(Math.min(250, Math.max(50, next))); };
+  const [aiEnabled, setAiEnabled] = useState(false); const [aiToken, setAiToken] = useState(''); const [aiBusy, setAiBusy] = useState(false); const [aiError, setAiError] = useState(''); const [reviews, setReviews] = useState<PageReview[]>([]); const aiAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => aiAbort.current?.abort(), []);
   const [color, setColor] = useState(colors[0]); const [width, setWidth] = useState(5); const [notice, setNotice] = useState('');
   const fileRef = useRef<HTMLInputElement>(null); const imageRef = useRef<HTMLInputElement>(null); const bottomRef = useRef<HTMLDivElement>(null);
   const notify = (message: string) => { setNotice(message); window.setTimeout(() => setNotice(''), 3500); };
-  useEffect(() => { onPagesChange(board.id, state.pages); }, [board.id, state.pages, onPagesChange]);
+  useEffect(() => { if (!shared) onPagesChange(board.id, state.pages); }, [board.id, state.pages, onPagesChange, shared]);
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
@@ -252,7 +280,24 @@ function Editor({ board, onPagesChange }: EditorProps) {
       else if (!event.ctrlKey && !event.metaKey && !event.altKey) { if (event.key.toLowerCase() === 'p') setTool('pen'); if (event.key.toLowerCase() === 'e') setTool('eraser'); if (event.key.toLowerCase() === 't') setTool('text'); }
     };
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
-  }, []);
+  });
+  async function reviewPage() {
+    if (!aiToken.trim() || aiBusy) { if (!aiToken.trim()) setAiError('Введите токен проверки, заданный на сервере.'); return; }
+    const current = stateRef.current.pages.find(p => p.id === stateRef.current.current); if (!current) return;
+    const fingerprint = JSON.stringify(current); const controller = new AbortController(); aiAbort.current = controller; setAiBusy(true); setAiError('');
+    try {
+      const canvas = await paintPage(current);
+      const response = await fetch('/api/ai/review', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${aiToken.trim()}` }, body: JSON.stringify({ image: canvas.toDataURL('image/png') }), signal: controller.signal });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Не удалось выполнить проверку.');
+      const latest = stateRef.current.pages.find(p => p.id === current.id);
+      if (!latest || JSON.stringify(latest) !== fingerprint) { setAiError('Лист изменился во время проверки. Запустите её ещё раз.'); return; }
+      if (typeof result.summary !== 'string' || !Array.isArray(result.findings)) throw new Error('Получен некорректный ответ сервера.');
+      setReviews(previous => [...previous.filter(r => r.pageId !== current.id), { pageId: current.id, fingerprint, summary: result.summary, findings: result.findings }]);
+    } catch (error) { if (!controller.signal.aborted) setAiError(error instanceof Error ? error.message : 'Не удалось выполнить проверку.'); }
+    finally { if (aiAbort.current === controller) { aiAbort.current = null; setAiBusy(false); } }
+  }
+  function toggleAi() { if (aiEnabled) { aiAbort.current?.abort(); aiAbort.current = null; setAiBusy(false); setAiError(''); } setAiEnabled(!aiEnabled); }
   async function exportPdf() {
     try {
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
@@ -303,7 +348,7 @@ function Editor({ board, onPagesChange }: EditorProps) {
   }, [page, color]);
   function clear() { if ((page.strokes.length || page.texts.length || page.objects?.length) && window.confirm('Очистить активный лист?')) dispatch({ type: 'change', page: { ...page, strokes: [], texts: [], objects: [] } }); }
   return <>
-    <div className="editor-heading"><div><div className="eyebrow">ВАШЕ ПРОСТРАНСТВО</div><h1>{board.name} <span>✳</span></h1><p>Листы расположены друг за другом — прокрутите вниз.</p></div><button className="export" onClick={exportPdf}><Download size={17}/> Экспорт в PDF</button></div>
+    <div className="editor-heading"><div><div className="eyebrow">ВАШЕ ПРОСТРАНСТВО</div><h1>{board.name} <span>✳</span></h1><p>Листы расположены друг за другом — прокрутите вниз.</p>{shareLink && <p>Общая доска · <button className="copy-link" onClick={() => { navigator.clipboard?.writeText(shareLink).then(() => notify('Ссылка скопирована')).catch(() => window.prompt('Ссылка для совместной работы:', shareLink)); if (!navigator.clipboard) window.prompt('Ссылка для совместной работы:', shareLink); }}>Скопировать ссылку</button></p>}</div><button className="export" onClick={exportPdf}><Download size={17}/> Экспорт в PDF</button></div>
     <div className="editor" style={{ '--zoom-factor': zoom / 100 } as React.CSSProperties}><aside className="toolbar" aria-label="Инструменты рисования">
       <button className={'tool ' + (tool === 'select' ? 'active' : '')} onClick={() => setTool('select')} title="Выбрать и переместить объект" aria-label="Выбрать объект" aria-pressed={tool === 'select'}><SelectIcon size={21}/></button>
       <button className={'tool ' + (tool === 'pen' ? 'active' : '')} onClick={() => setTool('pen')} title="Ручка (P)" aria-label="Ручка" aria-pressed={tool === 'pen'}><PenLine size={21}/></button>
@@ -313,18 +358,56 @@ function Editor({ board, onPagesChange }: EditorProps) {
       <button className={'tool ' + (tool === 'ellipse' ? 'active' : '')} onClick={() => setTool('ellipse')} title="Эллипс" aria-label="Эллипс" aria-pressed={tool === 'ellipse'}><Circle size={21}/></button>
       <button className="tool" onClick={() => imageRef.current?.click()} title="Вставить изображение" aria-label="Вставить изображение"><ImagePlus size={21}/></button><input ref={imageRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={insertImage}/>
       <button className={'tool ' + (tool === 'text' ? 'active' : '')} onClick={() => setTool('text')} title="Текст (T)" aria-label="Текст" aria-pressed={tool === 'text'}><Type size={21}/></button><div className="tool-divider"/>
-      <button className="tool" onClick={() => dispatch({ type: 'undo' })} disabled={!state.past.length} title="Отменить (Ctrl+Z)" aria-label="Отменить"><Undo2 size={20}/></button><button className="tool" onClick={() => dispatch({ type: 'redo' })} disabled={!state.future.length} title="Повторить (Ctrl+Shift+Z)" aria-label="Повторить"><Redo2 size={20}/></button><div className="tool-divider"/>
+      <button className="tool" onClick={() => dispatch({ type: 'undo' })} disabled={shared ? !shared.undo.canUndo() : !state.past.length} title="Отменить (Ctrl+Z)" aria-label="Отменить"><Undo2 size={20}/></button><button className="tool" onClick={() => dispatch({ type: 'redo' })} disabled={shared ? !shared.undo.canRedo() : !state.future.length} title="Повторить (Ctrl+Shift+Z)" aria-label="Повторить"><Redo2 size={20}/></button><div className="tool-divider"/>
+      <button className={"tool " + (aiEnabled ? "active" : "")} onClick={toggleAi} aria-label={aiEnabled ? "Выключить режим ИИ" : "Включить режим ИИ"} title={aiEnabled ? "Выключить режим ИИ" : "Включить режим ИИ"} aria-pressed={aiEnabled}><Sparkles size={20}/></button>
       <button className="tool fullscreen-pdf" onClick={exportPdf} title="Экспорт в PDF" aria-label="Экспорт в PDF"><Download size={20}/></button>
       <button className="tool delete" onClick={clear} disabled={!page.strokes.length && !page.texts.length && !page.objects?.length} title="Очистить активный лист" aria-label="Очистить активный лист"><Trash2 size={20}/></button></aside>
-      <div className="board-wrap"><div className="settings"><div className="setting"><span className="setting-label">ЦВЕТ</span><div className="swatches">{colors.map(c => <button key={c} aria-label={`Цвет ${c}`} aria-pressed={color === c} onClick={() => setColor(c)} className={'swatch ' + (color === c ? 'selected' : '')} style={{ '--swatch': c } as React.CSSProperties}><span/></button>)}</div></div><div className="settings-divider"/><div className="setting size-setting"><label className="setting-label" htmlFor="size">ТОЛЩИНА</label><div className="size-control"><span className="size-dot small"/><input id="size" type="range" min="2" max="20" value={width} onChange={e => setWidth(Number(e.target.value))}/><span className="size-dot large"/><span className="size-value">{width} px</span></div></div></div>
-        {state.pages.map((p, index) => <PageView key={p.id} page={p} index={index} count={state.pages.length} selected={p.id === page.id} tool={tool} color={color} width={width} dispatch={dispatch}/>)}
+      <div className="board-wrap">{aiEnabled && <section className="ai-panel" aria-label="Проверка Codex"><div className="ai-panel-header"><strong>Проверка Codex</strong><button onClick={toggleAi}>Выключить</button></div><p>Проверяется активный лист. Замечания могут содержать ошибки; перепроверьте их.</p><label>Токен проверки <input type="password" value={aiToken} onChange={e => setAiToken(e.target.value)} autoComplete="off" placeholder="Токен сервера"/></label><button className="ai-review-button" disabled={aiBusy} onClick={reviewPage}>{aiBusy ? 'Проверка выполняется…' : 'Проверить активный лист'}</button>{aiError && <p role="alert" className="ai-error">{aiError}</p>}{reviews.filter(r => r.pageId === page.id && r.fingerprint === JSON.stringify(page)).map(r => <div key={r.pageId} className="ai-results"><p>{r.summary}</p>{r.findings.length > 0 && <ol>{r.findings.map((f, i) => <li key={i}>{f.message}</li>)}</ol>}</div>)}{reviews.some(r => r.pageId === page.id && r.fingerprint !== JSON.stringify(page)) && <p>Лист изменился после проверки. Проверьте его заново.</p>}</section>}<div className="settings"><div className="setting"><span className="setting-label">ЦВЕТ</span><div className="swatches">{colors.map(c => <button key={c} aria-label={`Цвет ${c}`} aria-pressed={color === c} onClick={() => setColor(c)} className={'swatch ' + (color === c ? 'selected' : '')} style={{ '--swatch': c } as React.CSSProperties}><span/></button>)}</div></div><div className="settings-divider"/><div className="setting size-setting"><label className="setting-label" htmlFor="size">ТОЛЩИНА</label><div className="size-control"><span className="size-dot small"/><input id="size" type="range" min="2" max="20" value={width} onChange={e => setWidth(Number(e.target.value))}/><span className="size-dot large"/><span className="size-value">{width} px</span></div></div></div>
+        {state.pages.map((p, index) => <PageView key={p.id} page={p} index={index} count={state.pages.length} selected={p.id === page.id} review={aiEnabled ? reviews.find(r => r.pageId === p.id && r.fingerprint === JSON.stringify(p)) : undefined} tool={tool} color={color} width={width} dispatch={dispatch}/>)}
         <div ref={bottomRef}><button className="add-sheet" onClick={() => { dispatch({ type: 'add' }); window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 50); }}><Plus size={18}/> Добавить лист A4</button></div>
         <div className="data-actions"><button onClick={exportJson}><FileJson size={16}/> Скачать JSON</button><button onClick={() => fileRef.current?.click()}><Upload size={16}/> Загрузить JSON</button><input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={importJson}/><span>Для сохранения и обработки данных доски</span></div>
       </div></div><div className="zoom-controls" role="group" aria-label="Масштаб доски"><button onClick={() => changeZoom(zoom - 25)} disabled={zoomLocked || zoom <= 50} title="Уменьшить" aria-label="Уменьшить"><Minus size={17}/></button><button className="zoom-value" onClick={() => changeZoom(100)} disabled={zoomLocked} title="Вернуть масштаб 100%" aria-label={`Масштаб ${zoom} процентов, вернуть 100 процентов`}>{zoom}%</button><button onClick={() => changeZoom(zoom + 25)} disabled={zoomLocked || zoom >= 250} title="Увеличить" aria-label="Увеличить"><Plus size={17}/></button><span className="zoom-separator"/><button className={zoomLocked ? 'zoom-lock active' : 'zoom-lock'} onClick={() => setZoomLocked(!zoomLocked)} aria-pressed={zoomLocked} aria-label={zoomLocked ? 'Разблокировать масштаб' : 'Зафиксировать масштаб'} title={zoomLocked ? 'Разблокировать масштаб' : 'Зафиксировать масштаб'}>{zoomLocked ? <Lock size={16}/> : <Unlock size={16}/>}</button></div><footer>Создавайте свободно. Всё сохраняется в этом браузере.</footer>{notice && <div className="toast" role="status">{notice}</div>}</>;
 }
+function SharedBoard({ room, seed, onRemember }: { room: string; seed?: Board; onRemember: (room: string, name: string) => void }) {
+  const [collaboration] = useState(() => new Collaboration(room, seed));
+  const [ready, setReady] = useState(false); const [connected, setConnected] = useState(false); const [board, setBoard] = useState<Board | null>(null);
+  useEffect(() => { if (ready && board) onRemember(room, board.name); }, [ready, board?.name, room, onRemember]);
+  const [shareLink, setShareLink] = useState<string | null>(null);
+  const [addressFailed, setAddressFailed] = useState(false);
+  useEffect(() => {
+    const url = new URL(location.href); url.search = ''; url.hash = ''; url.searchParams.set('room', room);
+    const isLoopback = url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\./.test(url.hostname) || url.hostname === '0.0.0.0';
+    if (!isLoopback) { setShareLink(url.href); return; }
+    const controller = new AbortController();
+    fetch('/api/network', { signal: controller.signal, cache: 'no-store' }).then(response => { if (!response.ok) throw new Error('Network address unavailable'); return response.json(); }).then((data: { address?: unknown }) => {
+      if (typeof data.address !== 'string' || !data.address || /[\/:?#@\s]/.test(data.address)) throw new Error('Network address unavailable');
+      url.hostname = data.address; setShareLink(url.href);
+    }).catch(() => { if (!controller.signal.aborted) setAddressFailed(true); });
+    return () => controller.abort();
+  }, [room]);
+  useEffect(() => {
+    const sync = (synced: boolean) => { if (synced) { setBoard(collaboration.snapshot()); setReady(true); } };
+    const status = ({ status }: { status: string }) => setConnected(status === 'connected');
+    const update = () => { const current = collaboration.snapshot(); if (current) setBoard(current); };
+    collaboration.provider.on('sync', sync); collaboration.provider.on('status', status); collaboration.doc.on('update', update);
+    if (collaboration.provider.synced) sync(true); if (collaboration.provider.wsconnected) setConnected(true);
+    return () => { collaboration.provider.off('sync', sync); collaboration.provider.off('status', status); collaboration.doc.off('update', update); collaboration.destroy(); };
+  }, [collaboration]);
+  return <>{addressFailed && <div className="collab-status" role="alert">Не удалось определить сетевой адрес. Откройте доску по сетевому адресу компьютера или задайте SHARE_HOST при запуске сервера.</div>}<div className="collab-status" role="status">{connected ? 'Подключено к общей доске' : 'Нет соединения с сервером: изменения синхронизируются после переподключения, пока вкладка открыта'} <a href={location.pathname}>Локальные доски</a></div>
+    {!ready ? <p className="collab-loading">Подключение к общей доске… Проверьте, что сервер совместной работы запущен.</p> : board ? <Editor board={board} onPagesChange={() => {}} shared={collaboration} shareLink={shareLink ?? undefined}/> : <p className="collab-loading">Доска не найдена или пока не создана. Проверьте ссылку.</p>}</>;
+}
+type SharedEntry = { room: string; name: string };
+const SHARED_KEY = 'onlineboard-shared-list-v1';
+function readShared(): SharedEntry[] {
+  try { const value: unknown = JSON.parse(localStorage.getItem(SHARED_KEY) || '[]'); return Array.isArray(value) ? value.filter(v => v && typeof v.name === 'string' && typeof v.room === 'string' && /^[a-f0-9-]{36}$/.test(v.room)) : []; } catch { return []; }
+}
 function App() {
   const [boards, setBoards] = useState<Board[]>(readBoards); const [selected, setSelected] = useState(() => boards[0].id); const [saved, setSaved] = useState(true);
+  const [sharedBoards, setSharedBoards] = useState<SharedEntry[]>(readShared);
+  const rememberShared = useCallback((room: string, name: string) => setSharedBoards(items => items.some(item => item.room === room) ? items : [...items, { room, name }]), []);
+  useEffect(() => { try { localStorage.setItem(SHARED_KEY, JSON.stringify(sharedBoards)); } catch { /* Local board list may be unavailable. */ } }, [sharedBoards]);
   const [fullscreen, setFullscreen] = useState(false);
+  const [sharedSession, setSharedSession] = useState<{ room: string; seed?: Board } | null>(() => { const room = new URLSearchParams(location.search).get('room'); return room && /^[a-f0-9-]{36}$/.test(room) ? { room } : null; });
   useEffect(() => {
     const changed = () => { if (!document.fullscreenElement) setFullscreen(false); };
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape' && !document.fullscreenElement) setFullscreen(false); };
@@ -340,13 +423,21 @@ function App() {
     try { if (document.documentElement.requestFullscreen && !document.fullscreenElement) await document.documentElement.requestFullscreen(); } catch { /* Use the distraction-free layout if fullscreen is unavailable. */ }
     setFullscreen(true);
   }
+  useEffect(() => {
+    const onPop = () => { const room = new URLSearchParams(location.search).get('room'); setSharedSession(room && /^[a-f0-9-]{36}$/.test(room) ? { room } : null); };
+    window.addEventListener('popstate', onPop); return () => window.removeEventListener('popstate', onPop);
+  }, []);
   const board = boards.find(b => b.id === selected) ?? boards[0];
   useEffect(() => { try { localStorage.setItem(BOARDS_KEY, JSON.stringify(boards)); setSaved(true); } catch { setSaved(false); } }, [boards]);
   const onPagesChange = useCallback((boardId: string, pages: Page[]) => { setBoards(items => items.map(b => b.id === boardId && b.pages !== pages ? { ...b, pages } : b)); }, []);
   function addBoard() { const name = window.prompt('Название новой доски:', `Доска ${boards.length + 1}`)?.trim(); if (!name) return; const next = { id: id(), name, pages: [newPage()] }; setBoards(b => [...b, next]); setSelected(next.id); window.scrollTo({ top: 0 }); }
+  function shareBoard() { const room = roomId(); rememberShared(room, board.name); const url = new URL(location.href); url.search = ''; url.hash = ''; url.searchParams.set('room', room); history.pushState(null, '', url); setSharedSession({ room, seed: board }); }
+  function openShared(room: string) { const url = new URL(location.href); url.search = ''; url.hash = ''; url.searchParams.set('room', room); history.pushState(null, '', url); setSharedSession({ room }); }
+  function renameShared(entry: SharedEntry) { const name = window.prompt('Название общей доски в вашем списке:', entry.name)?.trim(); if (name) setSharedBoards(items => items.map(item => item.room === entry.room ? { ...item, name } : item)); }
+  function forgetShared(entry: SharedEntry) { if (window.confirm(`Убрать «${entry.name}» из списка? Сама доска на сервере сохранится.`)) setSharedBoards(items => items.filter(item => item.room !== entry.room)); }
   function renameBoard() { const name = window.prompt('Новое название доски:', board.name)?.trim(); if (name) setBoards(items => items.map(b => b.id === board.id ? { ...b, name } : b)); }
   function deleteBoard() { if (boards.length <= 1 || !window.confirm(`Удалить доску «${board.name}» со всеми листами?`)) return; const remaining = boards.filter(b => b.id !== board.id); setBoards(remaining); setSelected(remaining[0].id); window.scrollTo({ top: 0 }); }
   return <div className={"app " + (fullscreen ? "focus-mode" : "")}><button className="fullscreen-toggle" onClick={toggleFullscreen} title={fullscreen ? "Выйти из полноэкранного режима (Esc)" : "Полноэкранный режим"} aria-label={fullscreen ? "Выйти из полноэкранного режима" : "Полноэкранный режим"}>{fullscreen ? <Minimize2 size={20}/> : <Maximize2 size={20}/>}<span>{fullscreen ? "Выйти" : "На весь экран"}</span></button><header className="topbar"><div className="brand"><div className="brand-icon"><span></span><span></span><span></span><span></span></div><strong>доска<span>.</span></strong><div className="divider"/><div className="board-title"><b>Мои доски</b><small>Личное пространство</small></div></div><span className={'save-status ' + (saved ? '' : 'error')}><Check size={14}/>{saved ? 'Сохранено локально' : 'Не удалось сохранить'}</span></header>
-    <main className="workspace"><div className="boards-panel"><label htmlFor="board-select">ДОСКА</label><select id="board-select" value={board.id} onChange={event => { setSelected(event.target.value); window.scrollTo({ top: 0 }); }}>{boards.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select><button onClick={addBoard}><Plus size={16}/> Новая доска</button><button onClick={renameBoard}>Переименовать</button><button onClick={deleteBoard} disabled={boards.length === 1}>Удалить</button></div><Editor key={board.id} board={board} onPagesChange={onPagesChange}/></main></div>;
+    <main className="workspace">{sharedSession ? <SharedBoard key={sharedSession.room} room={sharedSession.room} seed={sharedSession.seed} onRemember={rememberShared}/> : <><div className="boards-panel"><label htmlFor="board-select">ДОСКА</label><select id="board-select" value={board.id} onChange={event => { setSelected(event.target.value); window.scrollTo({ top: 0 }); }}>{boards.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select><button onClick={addBoard}><Plus size={16}/> Новая доска</button><button onClick={shareBoard}>Открыть совместный доступ</button><button onClick={renameBoard}>Переименовать</button><button onClick={deleteBoard} disabled={boards.length === 1}>Удалить</button></div>{sharedBoards.length > 0 && <section className="shared-list" aria-label="Совместные доски"><h2>Совместные доски</h2>{sharedBoards.map(entry => <div className="shared-item" key={entry.room}><button className="shared-open" onClick={() => openShared(entry.room)}>{entry.name}</button><button onClick={() => renameShared(entry)} aria-label={`Переименовать ${entry.name} в списке`}>Переименовать</button><button onClick={() => forgetShared(entry)} aria-label={`Убрать ${entry.name} из списка`}>Убрать</button></div>)}</section>}<Editor key={board.id} board={board} onPagesChange={onPagesChange}/></>}</main></div>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);

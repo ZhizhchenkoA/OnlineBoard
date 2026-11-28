@@ -1,0 +1,56 @@
+import http from 'node:http';
+import os from 'node:os';
+import dgram from 'node:dgram';
+import { readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { handleReview } from './ai-review.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+process.env.YPERSISTENCE ??= path.join(root, '.collab-data');
+const { setupWSConnection } = await import('y-websocket/bin/utils');
+function networkAddress() {
+  if (process.env.SHARE_HOST) return Promise.resolve(process.env.SHARE_HOST);
+  const all = Object.entries(os.networkInterfaces()).flatMap(([name, items]) => (items ?? []).filter(item => item.family === 'IPv4' && !item.internal && !item.address.startsWith('169.254.')).map(item => ({ name, address: item.address })));
+  const physical = all.filter(item => !/^(tun|tap|utun|wg|docker|veth|br-|virbr|vbox|vmnet|tailscale|zt)/i.test(item.name));
+  const candidates = physical.length ? physical : all;
+  if (!candidates.length) return Promise.resolve(null);
+  return new Promise(resolve => {
+    const socket = dgram.createSocket('udp4'); let done = false;
+    const finish = address => { if (done) return; done = true; socket.close(); resolve(candidates.some(item => item.address === address) ? address : candidates[0].address); };
+    socket.once('error', () => finish(null));
+    socket.connect(53, '1.1.1.1', () => finish(socket.address().address));
+  });
+}
+const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (await handleReview(req, res, url.pathname)) return;
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return; }
+    if (url.pathname === '/api/network') {
+      const listeningAddress = server.address();
+      const loopbackOnly = typeof listeningAddress === 'object' && listeningAddress && (listeningAddress.address === '127.0.0.1' || listeningAddress.address === '::1');
+      const address = loopbackOnly ? null : await networkAddress();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ address })); return;
+    }
+    let name = decodeURIComponent(url.pathname);
+    if (name === '/') name = '/index.html';
+    const base = path.join(root, 'dist'); const file = path.resolve(base, '.' + name);
+    if (!file.startsWith(base + path.sep)) { res.writeHead(403).end(); return; }
+    const info = await stat(file); if (!info.isFile()) throw new Error('not a file');
+    const data = await readFile(file);
+    res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  } catch { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Не найдено'); }
+});
+const wss = new WebSocketServer({ noServer: true, maxPayload: 12 * 1024 * 1024 });
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://localhost'); const match = /^\/collab\/([a-f0-9-]{36})$/.exec(url.pathname);
+  if (!match) { socket.destroy(); return; }
+  wss.handleUpgrade(req, socket, head, ws => setupWSConnection(ws, req, { docName: match[1] }));
+});
+const port = Number(process.env.PORT || 3000); const host = process.env.HOST || '0.0.0.0';
+server.listen(port, host, () => console.log(`Доска: http://localhost:${port} (сервер слушает ${host})`));
