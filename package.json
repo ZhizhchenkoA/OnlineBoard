@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "function-plot": "^1.26.0",
     "jspdf": "latest",
     "lucide-react": "latest",
     "react": "latest",

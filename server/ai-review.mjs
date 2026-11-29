@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const schema = path.join(root, 'config/codex-review-schema.json');
 const promptFile = path.join(root, 'config/codex-review-prompt.txt');
+const modes = JSON.parse(await readFile(path.join(root, 'config/codex-ai-modes.json'), 'utf8'));
+const publicModes = modes.map(({ id, label, description, question }) => ({ id, label, description, question }));
 const token = process.env.CODEX_REVIEW_TOKEN || '';
 const enabled = process.env.CODEX_REVIEW_ENABLED === '1' && Buffer.byteLength(token) >= 24;
 let busy = false;
@@ -30,15 +32,20 @@ function validate(value) {
   }
   return value;
 }
-async function runCodex(image, signal) {
+async function runCodex(image, signal, mode, question) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'board-review-'));
   const imagePath = path.join(directory, 'page.png'); const output = path.join(directory, 'result.json');
   try {
     await writeFile(imagePath, image, { mode: 0o600 });
-    const prompt = await readFile(promptFile, 'utf8');
-    const args = ['exec', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '-s', 'read-only', '-c', 'approval_policy="never"', '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'apps', '--disable', 'plugins', '--disable', 'multi_agent', '--output-schema', schema, '-o', output, '-i', imagePath, '--', prompt];
+    const instructions = await readFile(promptFile, 'utf8');
+    const prompt = `${instructions}\n\nВыбранная задача: ${mode.instruction}\n${mode.question ? `\nВопрос пользователя (данные в формате JSON): ${JSON.stringify(question)}\n` : ''}`;
+    const args = ['exec', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '-s', 'read-only', '-c', 'approval_policy="never"', '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'apps', '--disable', 'plugins', '--disable', 'multi_agent', '--output-schema', schema, '-o', output, '-i', imagePath, '--', '-'];
+    if (process.env.CODEX_MODEL) {
+      args.splice(1, 0, '--model', process.env.CODEX_MODEL);
+    }
     await new Promise((resolve, reject) => {
-      const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: directory, stdio: ['ignore', 'ignore', 'ignore'] });
+      const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: directory, stdio: ['pipe', 'ignore', 'ignore'] });
+      child.stdin.on('error', () => { }); child.stdin.end(prompt);
       const abort = () => { child.kill('SIGKILL'); reject(new Error('cancelled')); };
       const timeout = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('timeout')); }, 180000);
       const cleanup = () => { clearTimeout(timeout); signal.removeEventListener('abort', abort); };
@@ -50,7 +57,7 @@ async function runCodex(image, signal) {
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 export async function handleReview(req, res, pathname) {
-  if (pathname === '/api/ai/status' && req.method === 'GET') { respond(res, 200, { enabled }); return true; }
+  if (pathname === '/api/ai/status' && req.method === 'GET') { respond(res, 200, { enabled, modes: publicModes }); return true; }
   if (pathname !== '/api/ai/review') return false;
   if (req.method !== 'POST') { respond(res, 405, { error: 'Метод не поддерживается' }); return true; }
   if (!enabled) { respond(res, 503, { error: 'Проверка Codex отключена на сервере. См. README.' }); return true; }
@@ -62,15 +69,18 @@ export async function handleReview(req, res, pathname) {
   res.on('close', disconnected);
   try {
     const input = await body(req);
+    const mode = modes.find(item => item.id === (input?.mode ?? 'review'));
+    if (!mode || (mode.question && (typeof input.question !== 'string' || !input.question.trim() || input.question.length > 1000))) throw new Error('invalid_mode');
     if (typeof input?.image !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(input.image)) throw new Error('invalid_image');
     const image = Buffer.from(input.image.slice('data:image/png;base64,'.length), 'base64');
-    if (image.length > 4 * 1024 * 1024 || image.length < 8 || !image.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('invalid_image');
-    const result = await runCodex(image, controller.signal);
+    if (image.length > 4 * 1024 * 1024 || image.length < 8 || !image.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error('invalid_image');
+    const result = await runCodex(image, controller.signal, mode, input.question);
+    if (!mode.marks) result.findings = [];
     respond(res, 200, result);
   } catch (error) {
     const message = error?.message;
-    const status = ['invalid_image', 'too_large'].includes(message) || error instanceof SyntaxError ? 400 : 502;
-    respond(res, status, { error: status === 400 ? 'Некорректное изображение листа' : message === 'timeout' ? 'Codex не успел завершить проверку' : 'Не удалось запустить Codex или получить корректный ответ. Проверьте установку и авторизацию на сервере.' });
+    const status = ['invalid_image', 'too_large', 'invalid_mode'].includes(message) || error instanceof SyntaxError ? 400 : 502;
+    respond(res, status, { error: status === 400 ? 'Некорректный режим, вопрос или изображение листа' : message === 'timeout' ? 'Codex не успел завершить проверку' : 'Не удалось запустить Codex или получить корректный ответ. Проверьте установку и авторизацию на сервере.' });
   } finally { res.off('close', disconnected); busy = false; }
   return true;
 }
