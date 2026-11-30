@@ -12,10 +12,16 @@
     "start": "node server/index.mjs"
   },
   "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/browser": "^8.0.5",
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/filesystem": "^8.1.6",
+    "@capacitor/share": "^8.0.3",
     "@vitejs/plugin-react": "latest",
     "function-plot": "^1.26.0",
     "jspdf": "latest",
     "lucide-react": "latest",
+    "mathjax-full": "^3.2.2",
     "react": "latest",
     "react-dom": "latest",
     "typescript": "latest",
@@ -26,6 +32,7 @@
     "yjs": "^13.6.33"
   },
   "devDependencies": {
+    "@capacitor/cli": "^8.6.3",
     "@types/react": "latest",
     "@types/react-dom": "latest"
   }

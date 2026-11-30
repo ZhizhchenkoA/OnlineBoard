@@ -34,3 +34,14 @@ export function cropSelection(canvas: HTMLCanvasElement, area: Selection): HTMLC
   ctx.drawImage(canvas, area.x, area.y, area.width, area.height, 0, 0, area.width, area.height);
   return cropped;
 }
+
+export function containsPoint(area: Selection, point: Point): boolean {
+  if (point.x < area.x || point.y < area.y || point.x > area.x + area.width || point.y > area.y + area.height) return false;
+  if (!area.polygon) return true;
+  let inside = false; const points = area.polygon;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const a = points[i], b = points[j];
+    if ((a.y > point.y) !== (b.y > point.y) && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}

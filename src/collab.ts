@@ -12,6 +12,8 @@ function maps(page: SharedPage) {
 function makePage(page: Page): SharedPage {
   const result = new Y.Map<unknown>();
   const strokes = new Y.Array<Stroke>(); const texts = new Y.Map<TextBlock>(); const objects = new Y.Map<BoardObject>();
+  if (page.ruling) result.set('ruling', page.ruling);
+  if (page.layout) result.set('layout', page.layout);
   result.set('strokes', strokes); result.set('texts', texts); result.set('objects', objects);
   strokes.push(page.strokes.map(s => ({ ...s, id: s.id || makeId() })));
   page.texts.forEach(t => texts.set(t.id, t)); (page.objects ?? []).forEach(o => objects.set(o.id, o));
@@ -37,11 +39,11 @@ export class Collaboration {
     const pages = this.order.toArray().map(id => {
       const page = this.pages.get(id); if (!page) return null;
       const data = maps(page); if (!data.strokes || !data.texts || !data.objects) return null;
-      return { id, strokes: data.strokes.toArray(), texts: Array.from(data.texts.values()), objects: Array.from(data.objects.values()) };
+      return { id, ...(page.get('layout') === 'continuous' ? { layout: 'continuous' as const } : {}), ...(page.get('ruling') ? { ruling: page.get('ruling') as Page['ruling'] } : {}), strokes: data.strokes.toArray(), texts: Array.from(data.texts.values()), objects: Array.from(data.objects.values()) };
     }).filter((p): p is NonNullable<typeof p> => p !== null);
     return pages.length ? { id: 'shared', name: this.meta.get('name') || 'Общая доска', pages } : null;
   }
-  apply(before: Page[], after: Page[]) {
+  apply(before: Page[], after: Page[], automatic = false) {
     this.doc.transact(() => {
       const oldPages = new Map(before.map(p => [p.id, p])); const newPages = new Map(after.map(p => [p.id, p]));
       for (let i = this.order.length - 1; i >= 0; i--) { const id = this.order.get(i); if (oldPages.has(id) && !newPages.has(id)) { this.order.delete(i, 1); this.pages.delete(id); } }
@@ -50,6 +52,8 @@ export class Collaboration {
         if (!prev) { if (!this.pages.has(page.id)) { this.pages.set(page.id, makePage(page)); this.order.push([page.id]); } continue; }
         const shared = this.pages.get(page.id); if (!shared) continue;
         const { strokes, texts, objects } = maps(shared);
+        if (prev.layout !== page.layout) { if (page.layout) shared.set('layout', page.layout); else shared.delete('layout'); }
+        if (prev.ruling !== page.ruling) { if (page.ruling) shared.set('ruling', page.ruling); else shared.delete('ruling'); }
         const oldIds = new Set(prev.strokes.map(s => s.id)); const newIds = new Set(page.strokes.map(s => s.id));
         for (let i = strokes.length - 1; i >= 0; i--) { const stroke = strokes.get(i); if (oldIds.has(stroke.id) && !newIds.has(stroke.id)) strokes.delete(i, 1); }
         for (const stroke of page.strokes) if (!oldIds.has(stroke.id)) strokes.push([stroke]);
@@ -60,8 +64,8 @@ export class Collaboration {
         };
         updateMap(texts, prev.texts, page.texts); updateMap(objects, prev.objects ?? [], page.objects ?? []);
       }
-    }, LOCAL);
-    this.undo.stopCapturing();
+    }, automatic ? null : LOCAL);
+    if (!automatic) this.undo.stopCapturing();
   }
   destroy() { this.provider.destroy(); this.undo.destroy(); this.doc.destroy(); }
 }

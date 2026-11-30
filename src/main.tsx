@@ -1,39 +1,53 @@
+import { Capacitor } from '@capacitor/core';
+import { Filesystem, Directory } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
+import { Browser } from '@capacitor/browser';
 import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { jsPDF } from 'jspdf';
-import { PenLine, Eraser, Undo2, Redo2, Trash2, Download, MousePointer2, Check, CircleHelp, Type, Plus, FileJson, Upload, ImagePlus, Square, Circle, Minus, MousePointer2 as SelectIcon, Maximize2, Minimize2, Lock, Unlock, Sparkles, ChartNoAxesCombined, Scan, Copy, LassoSelect } from 'lucide-react';
+import { PenLine, Highlighter, Eraser, Undo2, Redo2, Trash2, Download, MousePointer2, Check, CircleHelp, Type, Plus, FileJson, Upload, ImagePlus, Square, Circle, Minus, MousePointer2 as SelectIcon, Maximize2, Minimize2, Lock, Unlock, Sparkles, ChartNoAxesCombined, Scan, Copy, LassoSelect, Sigma, Move } from 'lucide-react';
 import './style.css';
 import { Collaboration } from './collab';
+import { formulaImage, isLatex } from './formula';
 import GraphEditor from './GraphEditor';
-import { cropSelection, mapSelectionFinding, selectionFromPoints, selectionFromPolygon, type Selection } from './selection';
+import { containsPoint, cropSelection, mapSelectionFinding, selectionFromPoints, selectionFromPolygon, type Selection } from './selection';
 
 type Point = { x: number; y: number };
-export type Stroke = { id?: string; tool: 'pen' | 'eraser'; color: string; width: number; points: Point[] };
-export type TextBlock = { id: string; x: number; y: number; text: string; color: string };
+export type Stroke = { id?: string; tool: 'pen' | 'eraser' | 'highlighter'; color: string; width: number; points: Point[] };
+export type TextBlock = { id: string; x: number; y: number; text: string; color: string; scale?: number; kind?: 'latex' };
 export type BoardObject = { id: string; kind: 'rect' | 'ellipse' | 'line' | 'image'; x: number; y: number; width: number; height: number; color: string; strokeWidth: number; rising?: boolean; src?: string };
-export type Page = { id: string; strokes: Stroke[]; texts: TextBlock[]; objects?: BoardObject[] };
+export type Ruling = 'blank' | 'grid' | 'dots' | 'lines';
+export type Page = { id: string; strokes: Stroke[]; texts: TextBlock[]; objects?: BoardObject[]; ruling?: Ruling; layout?: 'continuous' };
 type DocumentData = { version: 2; format: 'A4'; width: number; height: number; pages: Page[] };
 type Snapshot = { pages: Page[]; current: string };
 type State = Snapshot & { past: Snapshot[]; future: Snapshot[] };
-type Action = { type: 'sync'; pages: Page[] } | { type: 'insert-object'; pageId: string; object: BoardObject } | { type: 'change'; page: Page } | { type: 'select'; id: string } | { type: 'add' } | { type: 'delete' } | { type: 'undo' } | { type: 'redo' } | { type: 'import'; pages: Page[] };
+type Action = { type: 'ruling'; ruling: Ruling } | { type: 'sync'; pages: Page[] } | { type: 'insert-object'; pageId: string; object: BoardObject } | { type: 'change'; page: Page } | { type: 'select'; id: string } | { type: 'add' } | { type: 'extend' } | { type: 'delete' } | { type: 'undo' } | { type: 'redo' } | { type: 'import'; pages: Page[] };
+const isAndroid = Capacitor.getPlatform() === 'android';
+async function shareFile(name: string, blob: Blob) {
+  const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1]); reader.onerror = reject; reader.readAsDataURL(blob); });
+  const file = await Filesystem.writeFile({ path: name, data, directory: Directory.Cache, recursive: true });
+  await Share.share({ title: name, url: file.uri, dialogTitle: 'Сохранить или отправить файл' });
+}
 const WIDTH = 1240, HEIGHT = 1754, TEXT_WIDTH = 360, TEXT_HEIGHT = 140, FONT_SIZE = 28;
 const STORAGE_KEY = 'onlineboard-demo-v2', OLD_KEY = 'onlineboard-demo-v1';
 const colors = ['#252936', '#ec5c57', '#f0ae3d', '#45a985', '#5678e9', '#9b6cdb'];
+const highlighterColors = ['#ffe34d', '#ff9ec2', '#ffa457', '#8ee48b', '#8ecbff', '#c1a0ff'];
 const id = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const roomId = () => { const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128; const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''); return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`; };
-const newPage = (): Page => ({ id: id(), strokes: [], texts: [] });
-const validStroke = (s: any): s is Stroke => s && (s.tool === 'pen' || s.tool === 'eraser') && typeof s.color === 'string' && Number.isFinite(s.width) && s.width > 0 && Array.isArray(s.points) && s.points.length > 0 && s.points.every((p: any) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+const rulings: Ruling[] = ['blank', 'grid', 'dots', 'lines'];
+const newPage = (ruling?: Ruling): Page => ({ id: id(), strokes: [], texts: [], ...(ruling ? { ruling } : {}) });
+const validStroke = (s: any): s is Stroke => s && (s.tool === 'pen' || s.tool === 'eraser' || s.tool === 'highlighter') && typeof s.color === 'string' && Number.isFinite(s.width) && s.width > 0 && Array.isArray(s.points) && s.points.length > 0 && s.points.every((p: any) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
 function parseDocument(value: unknown): Page[] | null {
   const doc = value as DocumentData;
   if (!doc || doc.version !== 2 || doc.format !== 'A4' || doc.width !== WIDTH || doc.height !== HEIGHT || !Array.isArray(doc.pages) || !doc.pages.length) return null;
   const ids = new Set<string>();
   for (const page of doc.pages) {
-    if (!page || typeof page.id !== 'string' || !page.id || ids.has(page.id) || !Array.isArray(page.strokes) || !page.strokes.every(validStroke) || !Array.isArray(page.texts)) return null;
+    if (!page || typeof page.id !== 'string' || !page.id || ids.has(page.id) || !Array.isArray(page.strokes) || !page.strokes.every(validStroke) || !Array.isArray(page.texts) || (page.ruling !== undefined && !rulings.includes(page.ruling)) || (page.layout !== undefined && page.layout !== 'continuous')) return null;
     if (page.objects !== undefined && (!Array.isArray(page.objects) || !page.objects.every(o => o && typeof o.id === 'string' && !!o.id && ['rect', 'ellipse', 'line', 'image'].includes(o.kind) && [o.x, o.y, o.width, o.height, o.strokeWidth].every(Number.isFinite) && o.x >= 0 && o.y >= 0 && o.width > 0 && o.height > 0 && o.x + o.width <= WIDTH && o.y + o.height <= HEIGHT && typeof o.color === 'string' && (o.kind !== 'image' || (typeof o.src === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(o.src)))))) return null;
     if (page.objects && new Set(page.objects.map(o => o.id)).size !== page.objects.length) return null;
     ids.add(page.id); const textIds = new Set<string>();
     for (const t of page.texts) {
-      if (!t || typeof t.id !== 'string' || !t.id || textIds.has(t.id) || !Number.isFinite(t.x) || !Number.isFinite(t.y) || t.x < 0 || t.x > WIDTH - TEXT_WIDTH || t.y < 0 || t.y > HEIGHT - TEXT_HEIGHT || typeof t.text !== 'string' || typeof t.color !== 'string') return null;
+      if (!t || typeof t.id !== 'string' || !t.id || textIds.has(t.id) || !Number.isFinite(t.x) || !Number.isFinite(t.y) || t.x < 0 || t.x > WIDTH - TEXT_WIDTH * (t.scale ?? 1) || t.y < 0 || t.y > HEIGHT - TEXT_HEIGHT * (t.scale ?? 1) || (t.scale !== undefined && (!Number.isFinite(t.scale) || t.scale < 0.1 || t.scale > 3)) || (t.kind !== undefined && t.kind !== 'latex') || typeof t.text !== 'string' || typeof t.color !== 'string') return null;
       textIds.add(t.id);
     }
   }
@@ -67,8 +81,10 @@ function reducer(state: State, action: Action): State {
       const target = state.pages.find(p => p.id === action.page.id); if (!target) return state;
       return commit(state.pages.map(p => p.id === target.id ? action.page : p), target.id);
     }
+    case 'ruling': { if (state.pages.every(p => (p.ruling ?? 'dots') === action.ruling)) return state; return commit(state.pages.map(p => ({ ...p, ruling: action.ruling })), state.current); }
     case 'select': return state.pages.some(p => p.id === action.id) ? { ...state, current: action.id } : state;
-    case 'add': { const next = newPage(); return commit([...state.pages, next], next.id); }
+    case 'add': { const next = newPage(page.ruling); return commit([...state.pages, next], next.id); }
+    case 'extend': { const next = newPage(state.pages[state.pages.length - 1].ruling); return { ...state, pages: [...state.pages, next] }; }
     case 'delete': {
       if (state.pages.length === 1) return state;
       const pages = state.pages.filter(p => p.id !== page.id);
@@ -84,19 +100,19 @@ function reducer(state: State, action: Action): State {
   }
 }
 function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
-  ctx.save(); ctx.globalCompositeOperation = stroke.tool === 'eraser' ? 'destination-out' : 'source-over';
+  ctx.save(); ctx.globalCompositeOperation = stroke.tool === 'eraser' ? 'destination-out' : 'source-over'; ctx.globalAlpha = stroke.tool === 'highlighter' ? 0.3 : 1;
   ctx.strokeStyle = stroke.color; ctx.fillStyle = stroke.color; ctx.lineWidth = stroke.width; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   ctx.beginPath(); ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
   if (stroke.points.length === 1) { ctx.arc(stroke.points[0].x, stroke.points[0].y, stroke.width / 2, 0, Math.PI * 2); ctx.fill(); }
   else { for (const point of stroke.points.slice(1)) ctx.lineTo(point.x, point.y); ctx.stroke(); }
   ctx.restore();
 }
-function wrappedLines(text: string, ctx: CanvasRenderingContext2D): string[] {
+function wrappedLines(text: string, ctx: CanvasRenderingContext2D, scale = 1): string[] {
   const lines: string[] = [];
   for (const paragraph of text.split('\n')) {
     let line = '';
     for (const char of paragraph) {
-      if (line && ctx.measureText(line + char).width > TEXT_WIDTH - 8) { lines.push(line); line = ''; }
+      if (line && ctx.measureText(line + char).width > (TEXT_WIDTH - 8) * scale) { lines.push(line); line = ''; }
       line += char;
     }
     lines.push(line);
@@ -106,8 +122,8 @@ function wrappedLines(text: string, ctx: CanvasRenderingContext2D): string[] {
 function textHeight(block: TextBlock): number {
   const ctx = document.createElement('canvas').getContext('2d');
   if (!ctx) return TEXT_HEIGHT;
-  ctx.font = `${FONT_SIZE}px Arial, sans-serif`;
-  return Math.min(HEIGHT - block.y, Math.max(TEXT_HEIGHT, wrappedLines(block.text, ctx).length * 36 + 8));
+  const scale = block.scale ?? 1; ctx.font = `${FONT_SIZE * scale}px Arial, sans-serif`;
+  return Math.min(HEIGHT - block.y, Math.max(TEXT_HEIGHT * scale, (wrappedLines(block.text, ctx, scale).length * 36 + 8) * scale));
 }
 async function paintPage(page: Page): Promise<HTMLCanvasElement> {
   const ink = document.createElement('canvas'); ink.width = WIDTH; ink.height = HEIGHT;
@@ -115,7 +131,11 @@ async function paintPage(page: Page): Promise<HTMLCanvasElement> {
   page.strokes.forEach(s => drawStroke(inkCtx, s));
   const output = document.createElement('canvas'); output.width = WIDTH; output.height = HEIGHT;
   const ctx = output.getContext('2d'); if (!ctx) throw new Error('Canvas unavailable');
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, WIDTH, HEIGHT); ctx.drawImage(ink, 0, 0);
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, WIDTH, HEIGHT);
+  const ruling = page.ruling ?? 'dots'; const spacing = 35;
+  ctx.save(); ctx.strokeStyle = '#dfe3eb'; ctx.fillStyle = '#dfe3eb'; ctx.lineWidth = 1;
+  if (ruling === 'dots') { for (let y = spacing / 2; y < HEIGHT; y += spacing) for (let x = spacing / 2; x < WIDTH; x += spacing) { ctx.beginPath(); ctx.arc(x, y, 1.3, 0, Math.PI * 2); ctx.fill(); } }
+  if (ruling === 'grid' || ruling === 'lines') { ctx.beginPath(); for (let y = spacing; y < HEIGHT; y += spacing) { ctx.moveTo(0, y); ctx.lineTo(WIDTH, y); } if (ruling === 'grid') for (let x = spacing; x < WIDTH; x += spacing) { ctx.moveTo(x, 0); ctx.lineTo(x, HEIGHT); } ctx.stroke(); } ctx.restore();
   for (const obj of page.objects ?? []) {
     if (obj.kind === 'image' && obj.src) {
       const image = new Image(); image.src = obj.src; await image.decode(); ctx.drawImage(image, obj.x, obj.y, obj.width, obj.height);
@@ -128,17 +148,21 @@ async function paintPage(page: Page): Promise<HTMLCanvasElement> {
       ctx.stroke(); ctx.restore();
     }
   }
+  // Keep strokes above images and graphs, while eraser strokes remain limited
+  // to the transparent ink layer and do not cut holes in those objects.
+  ctx.drawImage(ink, 0, 0);
   for (const block of page.texts) {
-    ctx.save(); ctx.beginPath(); ctx.rect(block.x, block.y, TEXT_WIDTH, textHeight(block)); ctx.clip();
-    ctx.fillStyle = block.color; ctx.font = `${FONT_SIZE}px Arial, sans-serif`; ctx.textBaseline = 'top';
-    let y = block.y + 4;
-    for (const line of wrappedLines(block.text, ctx)) { ctx.fillText(line, block.x + 4, y); y += 36; }
+    if (block.kind === 'latex' && block.text.trim()) { try { const formula = formulaImage(block.text, block.color, block.scale ?? 1); const image = new Image(); image.src = formula.src; await image.decode(); ctx.drawImage(image, block.x + 4 * (block.scale ?? 1), block.y + 4 * (block.scale ?? 1), formula.width, formula.height); } catch { /* Keep exporting the rest of the page. */ } continue; }
+    ctx.save(); ctx.beginPath(); ctx.rect(block.x, block.y, TEXT_WIDTH * (block.scale ?? 1), textHeight(block)); ctx.clip();
+    ctx.fillStyle = block.color; ctx.font = `${FONT_SIZE * (block.scale ?? 1)}px Arial, sans-serif`; ctx.textBaseline = 'top';
+    const scale = block.scale ?? 1; let y = block.y + 4 * scale;
+    for (const line of wrappedLines(block.text, ctx, scale)) { ctx.fillText(line, block.x + 4 * scale, y); y += 36 * scale; }
     ctx.restore();
   }
   return output;
 }
 export type Board = { id: string; name: string; pages: Page[] };
-type Tool = 'pen' | 'eraser' | 'text' | 'area' | 'lasso' | 'select' | 'rect' | 'ellipse' | 'line';
+type Tool = 'pen' | 'eraser' | 'highlighter' | 'text' | 'formula' | 'area' | 'lasso' | 'select' | 'rect' | 'ellipse' | 'line';
 const BOARDS_KEY = 'onlineboard-boards-v3';
 function readBoards(): Board[] {
   try {
@@ -161,14 +185,26 @@ function readBoards(): Board[] {
 type ReviewFinding = { x: number; y: number; width: number; height: number; message: string };
 type PageReview = { pageId: string; fingerprint: string; scope: Selection | null; modeLabel: string; summary: string; findings: ReviewFinding[] };
 type AiMode = { id: string; label: string; description: string; question: boolean };
-type PageViewProps = { selection: Selection | null; onSelection: (selection: Selection | null) => void; review?: PageReview; page: Page; index: number; count: number; selected: boolean; tool: Tool; color: string; width: number; dispatch: React.Dispatch<Action> };
-function PageView({ page, index, count, selected, tool, color, width, dispatch, review, selection, onSelection }: PageViewProps) {
+type ChatMessage = { role: 'user' | 'assistant'; content: string };
+function FormulaPreview({ block }: { block: TextBlock }) {
+  try { const formula = formulaImage(block.text, block.color, block.scale ?? 1); return <img className="formula-preview" src={formula.src} alt="" draggable={false} style={{left:`${(block.x + 4 * (block.scale ?? 1)) / WIDTH * 100}%`, top:`${(block.y + 4 * (block.scale ?? 1)) / HEIGHT * 100}%`, width:`${formula.width / WIDTH * 100}%`, height:`${formula.height / HEIGHT * 100}%`}}/>; }
+  catch { return null; }
+}
+type PageViewProps = { stylusOnly: boolean; selection: Selection | null; onSelection: (selection: Selection | null) => void; onResizeSelection: (area: Selection, factor: number) => void; review?: PageReview; page: Page; index: number; count: number; selected: boolean; tool: Tool; color: string; width: number; dispatch: React.Dispatch<Action> };
+function PageView({ page, index, count, selected, tool, color, width, dispatch, review, selection, onSelection, onResizeSelection, stylusOnly }: PageViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const active = useRef<Stroke | null>(null);
   const shapeStart = useRef<Point | null>(null);
   const areaStart = useRef<Point | null>(null);
+  const areaResize = useRef<{ pointerId: number; x: number; y: number; area: Selection; factor: number } | null>(null);
+  const areaMove = useRef<{ start: Point; area: Selection; pointerId: number } | null>(null);
   const lassoPoints = useRef<Point[] | null>(null);
   const [areaPreview, setAreaPreview] = useState<Selection | null>(null);
+  const [editingFormula, setEditingFormula] = useState<string | null>(null);
+  const [selectedText, setSelectedText] = useState<string | null>(null);
+  const [textPreview, setTextPreview] = useState<{ id: string; scale: number; x?: number; y?: number } | null>(null);
+  const textMove = useRef<{ pointerId: number; x: number; y: number; block: TextBlock } | null>(null);
+  const textResize = useRef<{ pointerId: number; x: number; y: number; block: TextBlock } | null>(null);
   const [selectedObject, setSelectedObject] = useState<string | null>(null);
   const [previewObject, setPreviewObject] = useState<BoardObject | null>(null);
   const transform = useRef<{ start: Point; object: BoardObject; mode: 'move' | 'resize' } | null>(null);
@@ -183,21 +219,31 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
     return { x: Math.max(0, Math.min(WIDTH, (event.clientX - rect.left) * WIDTH / rect.width)), y: Math.max(0, Math.min(HEIGHT, (event.clientY - rect.top) * HEIGHT / rect.height)) };
   }
   function select() { if (!selected) dispatch({ type: 'select', id: page.id }); }
+  function rejectTouch(event: React.PointerEvent<HTMLDivElement>) { if (stylusOnly && event.pointerType === 'touch') { event.preventDefault(); event.stopPropagation(); } }
+  function rejectTouchClick(event: React.MouseEvent<HTMLDivElement>) { const native = event.nativeEvent as MouseEvent & { pointerType?: string; sourceCapabilities?: { firesTouchEvents?: boolean } }; if (stylusOnly && (native.pointerType === 'touch' || native.sourceCapabilities?.firesTouchEvents)) { event.preventDefault(); event.stopPropagation(); } }
   function start(event: React.PointerEvent<HTMLCanvasElement>) {
-    if (active.current || (event.pointerType === 'mouse' && event.button !== 0)) return;
-    select(); setSelectedObject(null); const p = point(event);
+    if (active.current || areaMove.current || areaStart.current || lassoPoints.current || shapeStart.current || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    select(); setSelectedObject(null); setSelectedText(null); const p = point(event);
     if (tool === 'select') return;
+    if ((tool === 'area' || tool === 'lasso') && selection?.pageId === page.id && containsPoint(selection, p)) { areaMove.current = { start: p, area: selection, pointerId: event.pointerId }; event.currentTarget.setPointerCapture(event.pointerId); return; }
     if (tool === 'area') { areaStart.current = p; setAreaPreview(null); event.currentTarget.setPointerCapture(event.pointerId); return; }
     if (tool === 'lasso') { lassoPoints.current = [p]; setAreaPreview(null); event.currentTarget.setPointerCapture(event.pointerId); return; }
     if (tool === 'rect' || tool === 'ellipse' || tool === 'line') { shapeStart.current = p; event.currentTarget.setPointerCapture(event.pointerId); return; }
-    if (tool === 'text') {
-      const block = { id: id(), x: Math.min(p.x, WIDTH - TEXT_WIDTH), y: Math.min(p.y, HEIGHT - TEXT_HEIGHT), text: '', color };
+    if (tool === 'text' || tool === 'formula') {
+      const block: TextBlock = { id: id(), x: Math.min(p.x, WIDTH - TEXT_WIDTH), y: Math.min(p.y, HEIGHT - TEXT_HEIGHT), text: '', color, ...(tool === 'formula' ? { kind: 'latex' as const } : {}) };
       dispatch({ type: 'change', page: { ...page, texts: [...page.texts, block] } }); return;
     }
     event.currentTarget.setPointerCapture(event.pointerId);
-    active.current = { id: id(), tool, color, width: tool === 'eraser' ? width * 5 : width, points: [p] }; render(page, active.current);
+    const strokeTool = event.pointerType === 'pen' && (event.button === 5 || (event.buttons & 32) !== 0) ? 'eraser' : tool;
+    active.current = { id: id(), tool: strokeTool, color, width: strokeTool === 'eraser' || strokeTool === 'highlighter' ? width * 5 : width, points: [p] }; render(page, active.current);
+  }
+  function movedArea(area: Selection, start: Point, end: Point): Selection {
+    const dx = Math.max(-area.x, Math.min(WIDTH - area.x - area.width, end.x - start.x));
+    const dy = Math.max(-area.y, Math.min(HEIGHT - area.y - area.height, end.y - start.y));
+    return { ...area, x: area.x + dx, y: area.y + dy, polygon: area.polygon?.map(p => ({ x: p.x + dx, y: p.y + dy })) };
   }
   function move(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (areaMove.current?.pointerId === event.pointerId && event.currentTarget.hasPointerCapture(event.pointerId)) { setAreaPreview(movedArea(areaMove.current.area, areaMove.current.start, point(event))); return; }
     if (lassoPoints.current && event.currentTarget.hasPointerCapture(event.pointerId)) { const next = point(event); const points = lassoPoints.current; const last = points[points.length - 1]; if (Math.hypot(next.x - last.x, next.y - last.y) >= 2 && points.length < 2000) { points.push(next); setAreaPreview(selectionFromPolygon(page.id, points, WIDTH, HEIGHT)); } return; }
     if (areaStart.current && event.currentTarget.hasPointerCapture(event.pointerId)) { setAreaPreview(selectionFromPoints(page.id, areaStart.current, point(event), WIDTH, HEIGHT)); return; }
     if (shapeStart.current && event.currentTarget.hasPointerCapture(event.pointerId) && (tool === 'rect' || tool === 'ellipse' || tool === 'line')) {
@@ -206,26 +252,41 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
     }
     if (!active.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return; active.current.points.push(point(event)); render(pageRef.current, active.current); }
   function finish(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (areaMove.current?.pointerId === event.pointerId && event.currentTarget.hasPointerCapture(event.pointerId)) {
+      const { area, start } = areaMove.current; areaMove.current = null; setAreaPreview(null);
+      if (event.type !== 'pointercancel') {
+        const moved = movedArea(area, start, point(event)); const dx = moved.x - area.x, dy = moved.y - area.y;
+        const boxInside = (x: number, y: number, w: number, h: number) => [ {x, y}, {x: x+w, y}, {x, y: y+h}, {x: x+w, y: y+h} ].every(p => containsPoint(area, p));
+        const current = pageRef.current;
+        if (dx || dy) {
+          const strokes = current.strokes.map(stroke => stroke.points.every(p => containsPoint(area, p)) ? { ...stroke, points: stroke.points.map(p => ({ x: p.x + dx, y: p.y + dy })) } : stroke);
+          const objects = (current.objects ?? []).map(obj => boxInside(obj.x, obj.y, obj.width, obj.height) ? { ...obj, x: obj.x + dx, y: obj.y + dy } : obj);
+          const texts = current.texts.map(t => boxInside(t.x, t.y, TEXT_WIDTH * (t.scale ?? 1), textHeight(t)) ? { ...t, x: t.x + dx, y: t.y + dy } : t);
+          dispatch({ type: 'change', page: { ...current, strokes, objects, texts } }); onSelection(moved);
+        }
+      }
+      event.currentTarget.releasePointerCapture(event.pointerId); return;
+    }
     if (lassoPoints.current && event.currentTarget.hasPointerCapture(event.pointerId)) { const points = lassoPoints.current; if (points.length < 2000) points.push(point(event)); const area = event.type === 'pointercancel' ? null : selectionFromPolygon(page.id, points, WIDTH, HEIGHT); lassoPoints.current = null; setAreaPreview(null); if (event.type !== 'pointercancel') onSelection(area); event.currentTarget.releasePointerCapture(event.pointerId); return; }
     if (areaStart.current && event.currentTarget.hasPointerCapture(event.pointerId)) { const area = event.type === 'pointercancel' ? null : selectionFromPoints(page.id, areaStart.current, point(event), WIDTH, HEIGHT); areaStart.current = null; setAreaPreview(null); if (event.type !== 'pointercancel') onSelection(area); event.currentTarget.releasePointerCapture(event.pointerId); return; }
     if (shapeStart.current && event.currentTarget.hasPointerCapture(event.pointerId) && (tool === 'rect' || tool === 'ellipse' || tool === 'line')) {
       const end = point(event), start = shapeStart.current; shapeStart.current = null; setPreviewObject(null);
       const x = Math.min(start.x, end.x), y = Math.min(start.y, end.y), w = Math.max(4, Math.abs(end.x - start.x)), h = Math.max(4, Math.abs(end.y - start.y));
-      if (Math.abs(end.x - start.x) + Math.abs(end.y - start.y) > 4) dispatch({ type: 'change', page: { ...pageRef.current, objects: [...(pageRef.current.objects ?? []), { id: id(), kind: tool, x: Math.min(x, WIDTH - w), y: Math.min(y, HEIGHT - h), width: w, height: h, color, strokeWidth: width, rising: (end.x - start.x) * (end.y - start.y) < 0 }] } });
+      if (event.type !== 'pointercancel' && Math.abs(end.x - start.x) + Math.abs(end.y - start.y) > 4) dispatch({ type: 'change', page: { ...pageRef.current, objects: [...(pageRef.current.objects ?? []), { id: id(), kind: tool, x: Math.min(x, WIDTH - w), y: Math.min(y, HEIGHT - h), width: w, height: h, color, strokeWidth: width, rising: (end.x - start.x) * (end.y - start.y) < 0 }] } });
       event.currentTarget.releasePointerCapture(event.pointerId); return;
     }
     if (!active.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
     const completed = active.current; active.current = null;
-    dispatch({ type: 'change', page: { ...pageRef.current, strokes: [...pageRef.current.strokes, completed] } }); event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.type === 'pointercancel') render(pageRef.current); else dispatch({ type: 'change', page: { ...pageRef.current, strokes: [...pageRef.current.strokes, completed] } }); event.currentTarget.releasePointerCapture(event.pointerId);
   }
   return <section className="page-sheet" aria-label={`Лист ${index + 1}`}>
     <div className="sheet-heading"><span>ЛИСТ {index + 1} <span className="sheet-count">/ {count}</span></span><button disabled={count === 1} onClick={() => { select(); if (window.confirm('Удалить этот лист со всем содержимым?')) dispatch({ type: 'delete' }); }}><Trash2 size={15}/> Удалить лист</button></div>
-    <div className={'board ' + (selected ? 'board-selected ' : '') + (tool === 'area' || tool === 'lasso' ? 'selection-mode' : '')}><canvas ref={canvasRef} width={WIDTH} height={HEIGHT} onPointerDown={start} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish} aria-label={`Лист ${index + 1} для рисования`}/>
+    <div onClickCapture={rejectTouchClick} onPointerDownCapture={rejectTouch} onPointerMoveCapture={rejectTouch} onPointerUpCapture={rejectTouch} onPointerCancelCapture={rejectTouch} className={'board ruling-' + (page.ruling ?? 'dots') + ' ' + (selected ? 'board-selected ' : '') + (tool === 'area' || tool === 'lasso' ? 'selection-mode ' : '') + (tool === 'pen' || tool === 'eraser' || tool === 'highlighter' ? 'drawing-over ' : '') + (tool === 'highlighter' ? 'highlight-mode ' : '')}><canvas ref={canvasRef} width={WIDTH} height={HEIGHT} onPointerDown={start} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish} aria-label={`Лист ${index + 1} для рисования`}/>
       {[...(page.objects ?? []), ...(previewObject?.id === 'preview' ? [previewObject] : [])].map(original => {
         const obj = previewObject && previewObject.id === original.id ? previewObject : original;
         const chosen = selectedObject === obj.id && tool === 'select';
         const down = (event: React.PointerEvent<HTMLDivElement>, mode: 'move' | 'resize') => {
-          if (tool !== 'select') return; event.stopPropagation(); event.preventDefault(); select(); setSelectedObject(obj.id);
+          if (tool !== 'select') return; event.stopPropagation(); event.preventDefault(); select(); setSelectedText(null); setSelectedObject(obj.id);
           transform.current = { start: { x: event.clientX, y: event.clientY }, object: obj, mode }; event.currentTarget.setPointerCapture(event.pointerId);
         };
         const drag = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -242,18 +303,89 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
         };
         return <div key={obj.id} className={'board-object ' + (chosen ? 'object-selected ' : '') + (tool === 'select' && obj.id !== 'preview' ? 'object-interactive' : '')} style={{ left: `${obj.x / WIDTH * 100}%`, top: `${obj.y / HEIGHT * 100}%`, width: `${obj.width / WIDTH * 100}%`, height: `${obj.height / HEIGHT * 100}%` }} onPointerDown={e => down(e, 'move')} onPointerMove={drag} onPointerUp={end} onPointerCancel={end}>
           {obj.kind === 'image' ? <img src={obj.src} alt="Изображение на листе" draggable={false}/> : <svg viewBox={`0 0 ${obj.width} ${obj.height}`} preserveAspectRatio="none" aria-hidden="true"><g fill="none" stroke={obj.color} strokeWidth={obj.strokeWidth} strokeLinecap="round" strokeLinejoin="round">{obj.kind === 'rect' ? <rect x={obj.strokeWidth / 2} y={obj.strokeWidth / 2} width={Math.max(0, obj.width - obj.strokeWidth)} height={Math.max(0, obj.height - obj.strokeWidth)}/> : obj.kind === 'ellipse' ? <ellipse cx={obj.width / 2} cy={obj.height / 2} rx={Math.max(0, (obj.width - obj.strokeWidth) / 2)} ry={Math.max(0, (obj.height - obj.strokeWidth) / 2)}/> : <line x1={obj.strokeWidth / 2} y1={obj.rising ? obj.height - obj.strokeWidth / 2 : obj.strokeWidth / 2} x2={obj.width - obj.strokeWidth / 2} y2={obj.rising ? obj.strokeWidth / 2 : obj.height - obj.strokeWidth / 2}/>}</g></svg>}
-          {chosen && <><button className="object-delete" aria-label="Удалить объект" title="Удалить объект" onPointerDown={e => e.stopPropagation()} onClick={() => { dispatch({ type: 'change', page: { ...pageRef.current, objects: (pageRef.current.objects ?? []).filter(o => o.id !== obj.id) } }); setSelectedObject(null); }}>×</button><div className="resize-handle" title="Изменить размер" onPointerDown={e => down(e, 'resize')} onPointerMove={drag} onPointerUp={end} onPointerCancel={end}/></>}
+          {chosen && <><button className="object-duplicate" aria-label="Дублировать объект" title="Дублировать объект" onPointerDown={e => e.stopPropagation()} onClick={() => { const dx = Math.min(30, WIDTH - obj.x - obj.width), dy = Math.min(30, HEIGHT - obj.y - obj.height); if (!dx && !dy) return; const copy = {...obj, id:id(), x:obj.x+dx, y:obj.y+dy}; dispatch({type:'change',page:{...pageRef.current,objects:[...(pageRef.current.objects ?? []),copy]}}); setSelectedObject(copy.id); }}>＋</button><button className="object-delete" aria-label="Удалить объект" title="Удалить объект" onPointerDown={e => e.stopPropagation()} onClick={() => { dispatch({ type: 'change', page: { ...pageRef.current, objects: (pageRef.current.objects ?? []).filter(o => o.id !== obj.id) } }); setSelectedObject(null); }}>×</button><div className="resize-handle" title="Изменить размер" onPointerDown={e => down(e, 'resize')} onPointerMove={drag} onPointerUp={end} onPointerCancel={end}/></>}
         </div>;
       })}
       {(areaPreview ?? (selection?.pageId === page.id ? selection : null)) && (() => { const area = areaPreview ?? selection!; return area.polygon ? <svg className="lasso-selection" aria-label="Выделенная область" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none"><polygon points={area.polygon.map(p => `${p.x},${p.y}`).join(" ")} vectorEffect="non-scaling-stroke" fillRule="evenodd"/></svg> : <div className="area-selection" aria-label="Выделенная область" style={{ left: `${area.x / WIDTH * 100}%`, top: `${area.y / HEIGHT * 100}%`, width: `${area.width / WIDTH * 100}%`, height: `${area.height / HEIGHT * 100}%` }}/>; })()}
+      {selection?.pageId === page.id && (tool === 'area' || tool === 'lasso') && (() => {
+        const area = areaResize.current && areaPreview ? areaPreview : selection;
+        const factorAt = (event: React.PointerEvent<HTMLDivElement>) => {
+          const start = areaResize.current!; const bounds = canvasRef.current!.getBoundingClientRect();
+          const dx = (event.clientX - start.x) * WIDTH / bounds.width, dy = (event.clientY - start.y) * HEIGHT / bounds.height;
+          const { width, height, x, y } = start.area;
+          const factor = 1 + (dx * width + dy * height) / (width * width + height * height);
+          return Math.max(4 / Math.min(width, height), Math.min((WIDTH - x) / width, (HEIGHT - y) / height, factor));
+        };
+        return <div className="selection-resize-handle" role="button" aria-label="Изменить размер выделенных объектов" title="Перетащите для изменения размера" style={{left:`${(area.x + area.width) / WIDTH * 100}%`,top:`${(area.y + area.height) / HEIGHT * 100}%`}}
+          onPointerDown={event => { if (event.pointerType === 'mouse' && event.button !== 0) return; event.preventDefault(); event.stopPropagation(); areaResize.current = {pointerId:event.pointerId,x:event.clientX,y:event.clientY,area:selection,factor:1}; event.currentTarget.setPointerCapture(event.pointerId); }}
+          onPointerMove={event => { const resize = areaResize.current; if (!resize || resize.pointerId !== event.pointerId) return; const factor = factorAt(event); resize.factor = factor; const origin = resize.area; setAreaPreview({...origin,width:origin.width*factor,height:origin.height*factor,polygon:origin.polygon?.map(p => ({x:origin.x+(p.x-origin.x)*factor,y:origin.y+(p.y-origin.y)*factor}))}); }}
+          onPointerUp={event => { const resize = areaResize.current; if (!resize || resize.pointerId !== event.pointerId) return; const factor = factorAt(event); areaResize.current = null; setAreaPreview(null); event.currentTarget.releasePointerCapture(event.pointerId); if (Math.abs(factor - 1) > 0.001) onResizeSelection(resize.area, factor); }}
+          onPointerCancel={event => { if (areaResize.current?.pointerId === event.pointerId) { areaResize.current = null; setAreaPreview(null); } }} />;
+      })()}
       {review?.findings.map((finding, i) => <div key={i} className="ai-mark" style={{ left: `${finding.x * 100}%`, top: `${finding.y * 100}%`, width: `${finding.width * 100}%`, height: `${finding.height * 100}%` }} title={finding.message}><span>{i + 1}</span></div>)}
-      {page.texts.map(block => <textarea key={`${block.id}-${block.text}`} aria-label="Текстовый блок" defaultValue={block.text} autoFocus={!block.text} placeholder="Введите текст…" style={{ left: `${block.x / WIDTH * 100}%`, top: `${block.y / HEIGHT * 100}%`, height: `${textHeight(block) / HEIGHT * 100}%`, color: block.color }} onInput={event => { const el = event.currentTarget; const boardHeight = el.parentElement?.clientHeight ?? 0; el.style.height = `${Math.min(boardHeight * (HEIGHT - block.y) / HEIGHT, Math.max(boardHeight * TEXT_HEIGHT / HEIGHT, el.scrollHeight))}px`; }} onFocus={select} onBlur={event => { const text = event.currentTarget.value; if (text !== block.text || !text.trim()) dispatch({ type: 'change', page: { ...pageRef.current, texts: pageRef.current.texts.map(t => t.id === block.id ? { ...t, text } : t).filter(t => t.text.trim()) } }); }}/>)}</div>
+      {page.texts.map(original => { const block = textPreview?.id === original.id ? { ...original, scale: textPreview.scale, x: textPreview.x ?? original.x, y: textPreview.y ?? original.y } : original; return <React.Fragment key={`${block.id}-${block.text}`}>{block.kind === 'latex' && block.text.trim() && editingFormula !== block.id && <FormulaPreview block={block}/>}<textarea className={block.kind === 'latex' ? 'formula-text' : undefined} aria-label={block.kind === 'latex' ? 'Формула LaTeX' : 'Текстовый блок'} defaultValue={block.text} autoFocus={!block.text} placeholder={block.kind === 'latex' ? 'Введите LaTeX, например \\frac{1}{2}' : 'Введите текст…'} style={{ left: `${block.x / WIDTH * 100}%`, top: `${block.y / HEIGHT * 100}%`, height: `${textHeight(block) / HEIGHT * 100}%`, width: `${TEXT_WIDTH * (block.scale ?? 1) / WIDTH * 100}%`, fontSize: `${2.258 * (block.scale ?? 1)}cqw`, padding: `${0.3226 * (block.scale ?? 1)}cqw`, color: block.kind === 'latex' && block.text && editingFormula !== block.id ? 'transparent' : block.color }} onInput={event => { const el = event.currentTarget; const boardHeight = el.parentElement?.clientHeight ?? 0; el.style.height = `${Math.min(boardHeight * (HEIGHT - block.y) / HEIGHT, Math.max(boardHeight * TEXT_HEIGHT * (block.scale ?? 1) / HEIGHT, el.scrollHeight))}px`; }} onFocus={() => { select(); setSelectedText(block.id); setSelectedObject(null); if (block.kind === 'latex') setEditingFormula(block.id); }} onBlur={event => { setEditingFormula(null); const text = event.currentTarget.value; if (text !== block.text || !text.trim()) dispatch({ type: 'change', page: { ...pageRef.current, texts: pageRef.current.texts.map(t => t.id === block.id ? { ...t, text, ...(block.kind === 'latex' || isLatex(text) ? { kind: 'latex' as const } : {}) } : t).filter(t => t.text.trim()) } }); }}/></React.Fragment>; })}
+      {selectedText && tool !== 'area' && tool !== 'lasso' && tool !== 'highlighter' && (() => {
+        const original = page.texts.find(t => t.id === selectedText); if (!original) return null;
+        const block = textPreview?.id === original.id ? { ...original, x: textPreview.x ?? original.x, y: textPreview.y ?? original.y } : original;
+        const clamp = (x: number, y: number, item: TextBlock) => ({ x: Math.max(0, Math.min(WIDTH - TEXT_WIDTH * (item.scale ?? 1), x)), y: Math.max(0, Math.min(HEIGHT - textHeight(item), y)) });
+        const positionAt = (event: React.PointerEvent<HTMLDivElement>) => { const drag = textMove.current!; const rect = canvasRef.current!.getBoundingClientRect(); return clamp(drag.block.x + (event.clientX - drag.x) * WIDTH / rect.width, drag.block.y + (event.clientY - drag.y) * HEIGHT / rect.height, drag.block); };
+        const commit = (position: Point) => { const current = pageRef.current; const actual = current.texts.find(t => t.id === original.id); if (!actual) return; const next = clamp(position.x, position.y, actual); if (Math.abs(actual.x - next.x) < 0.01 && Math.abs(actual.y - next.y) < 0.01) return; dispatch({ type: 'change', page: { ...current, texts: current.texts.map(t => t.id === original.id ? { ...t, ...next } : t) } }); };
+        return <div className="text-move-handle" role="button" tabIndex={0} aria-label={block.kind === 'latex' ? 'Переместить формулу' : 'Переместить текст'} title="Перетащите блок" style={{ left: `${block.x / WIDTH * 100}%`, top: `${block.y / HEIGHT * 100}%` }}
+          onPointerDown={event => { if (event.pointerType === 'mouse' && event.button !== 0) return; event.preventDefault(); event.stopPropagation(); select(); textMove.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, block: original }; event.currentTarget.setPointerCapture(event.pointerId); }}
+          onPointerMove={event => { if (textMove.current?.pointerId !== event.pointerId) return; setTextPreview({ id: original.id, scale: original.scale ?? 1, ...positionAt(event) }); }}
+          onPointerUp={event => { if (textMove.current?.pointerId !== event.pointerId) return; const position = positionAt(event); const handle = event.currentTarget; textMove.current = null; setTextPreview(null); handle.releasePointerCapture(event.pointerId); commit(position); requestAnimationFrame(() => { if (handle.isConnected) handle.focus({ preventScroll: true }); }); }}
+          onPointerCancel={event => { if (textMove.current?.pointerId === event.pointerId) { textMove.current = null; setTextPreview(null); } }}
+          onKeyDown={event => { const step = event.shiftKey ? 1 : 10; const dx = event.key === 'ArrowRight' ? step : event.key === 'ArrowLeft' ? -step : 0; const dy = event.key === 'ArrowDown' ? step : event.key === 'ArrowUp' ? -step : 0; if (!dx && !dy) return; event.preventDefault(); event.stopPropagation(); commit({ x: original.x + dx, y: original.y + dy }); }}><Move size={15}/></div>;
+      })()}
+      {selectedText && tool !== 'area' && tool !== 'lasso' && tool !== 'highlighter' && (() => {
+        const original = page.texts.find(t => t.id === selectedText); if (!original) return null;
+        const block = textPreview?.id === original.id ? { ...original, scale: textPreview.scale, x: textPreview.x ?? original.x, y: textPreview.y ?? original.y } : original;
+        const limit = (value: number, base: TextBlock) => Math.max(0.1, Math.min(3, (WIDTH - base.x) / TEXT_WIDTH, (HEIGHT - base.y) / TEXT_HEIGHT, value));
+        const scaleAt = (event: React.PointerEvent<HTMLDivElement>) => { const drag = textResize.current!; const rect = canvasRef.current!.getBoundingClientRect(); const dx = (event.clientX - drag.x) * WIDTH / rect.width; const dy = (event.clientY - drag.y) * HEIGHT / rect.height; const scale = drag.block.scale ?? 1; const w = TEXT_WIDTH * scale, h = textHeight(drag.block); return limit(scale * (1 + (dx * w + dy * h) / (w * w + h * h)), drag.block); };
+        const commit = (scale: number) => { const current = pageRef.current; const actual = current.texts.find(t => t.id === original.id); if (!actual || Math.abs((actual.scale ?? 1) - scale) < 0.001) return; dispatch({type:'change', page:{...current, texts:current.texts.map(t => t.id === original.id ? {...t, scale:limit(scale, t)} : t)}}); };
+        return <div className="text-resize-handle" role="slider" tabIndex={0} aria-label={block.kind === 'latex' ? 'Размер формулы' : 'Размер текста'} aria-valuemin={10} aria-valuemax={300} aria-valuenow={Math.round((block.scale ?? 1) * 100)} aria-valuetext={`${Math.round((block.scale ?? 1) * 100)} процентов`} title="Потяните, чтобы изменить размер" style={{left:`${(block.x + TEXT_WIDTH * (block.scale ?? 1)) / WIDTH * 100}%`,top:`${(block.y + textHeight(block)) / HEIGHT * 100}%`}}
+          onPointerDown={event => { if (event.pointerType === 'mouse' && event.button !== 0) return; event.preventDefault(); event.stopPropagation(); select(); textResize.current = {pointerId:event.pointerId,x:event.clientX,y:event.clientY,block:original}; event.currentTarget.setPointerCapture(event.pointerId); }}
+          onPointerMove={event => { if (textResize.current?.pointerId !== event.pointerId) return; setTextPreview({id:original.id,scale:scaleAt(event)}); }}
+          onPointerUp={event => { if (textResize.current?.pointerId !== event.pointerId) return; const scale = scaleAt(event); const handle = event.currentTarget; textResize.current = null; setTextPreview(null); handle.releasePointerCapture(event.pointerId); commit(scale); requestAnimationFrame(() => { if (handle.isConnected) handle.focus({ preventScroll: true }); }); }}
+          onPointerCancel={event => { if (textResize.current?.pointerId === event.pointerId) { textResize.current = null; setTextPreview(null); } }}
+          onKeyDown={event => { if (event.key !== 'ArrowUp' && event.key !== 'ArrowRight' && event.key !== 'ArrowDown' && event.key !== 'ArrowLeft') return; event.preventDefault(); event.stopPropagation(); commit(limit((original.scale ?? 1) + (event.key === 'ArrowUp' || event.key === 'ArrowRight' ? 0.1 : -0.1), original)); }} />;
+      })()}</div>
     <div className="board-footer"><span><span className="green-dot"/> {selected ? 'Активный лист' : `Лист ${index + 1}`}</span><span>A4 · 210 × 297 мм</span></div>
   </section>;
 }
 
-type EditorProps = { board: Board; onPagesChange: (boardId: string, pages: Page[]) => void; shared?: Collaboration; shareLink?: string };
-function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
+type Pin = { id: string; area: Selection; offset: number };
+function PinnedFragment({ pin, page, onClose, onRaise }: { pin: Pin; page: Page; onClose: () => void; onRaise: () => void }) {
+  const [image, setImage] = useState('');
+  const [error, setError] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const drag = useRef<{ pointerId: number; x: number; y: number; left: number; top: number } | null>(null);
+  const sizing = useRef<{ pointerId: number; x: number; y: number; width: number; height: number } | null>(null);
+  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+  const [position, setPosition] = useState(() => ({ x: Math.max(8, (window.innerWidth - Math.min(600, window.innerWidth - 90)) / 2 + pin.offset), y: 8 + pin.offset }));
+  function clamp(x: number, y: number) {
+    const bounds = panel.current?.getBoundingClientRect();
+    return { x: Math.max(0, Math.min(Math.max(0, window.innerWidth - (bounds?.width ?? 0)), x)), y: Math.max(0, Math.min(Math.max(0, window.innerHeight - 40), y)) };
+  }
+  useEffect(() => {
+    let cancelled = false;
+    setError(false);
+    paintPage(page).then(canvas => { if (!cancelled) setImage(cropSelection(canvas, pin.area).toDataURL('image/png')); }).catch(() => { if (!cancelled) setError(true); });
+    return () => { cancelled = true; };
+  }, [page, pin.area]);
+  useEffect(() => { const resize = () => setPosition(p => clamp(p.x, p.y)); window.addEventListener('resize', resize); resize(); return () => window.removeEventListener('resize', resize); }, []);
+  return <aside ref={panel} className="pinned-area" style={{ left: position.x, top: position.y, ...(size ? { width: size.width, height: size.height, maxHeight: 'none' } : {}) }} aria-label="Закреплённый фрагмент" onPointerDown={onRaise}>
+    <div className="pinned-header" title="Перетащите за заголовок" onPointerDown={event => {
+      if ((event.target as HTMLElement).closest('button') || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      drag.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, left: position.x, top: position.y };
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }} onPointerMove={event => { const d = drag.current; if (d?.pointerId === event.pointerId) setPosition(clamp(d.left + event.clientX - d.x, d.top + event.clientY - d.y)); }} onPointerUp={event => { if (drag.current?.pointerId === event.pointerId) { drag.current = null; event.currentTarget.releasePointerCapture(event.pointerId); } }} onPointerCancel={event => { if (drag.current?.pointerId === event.pointerId) drag.current = null; }}>
+      <span>⋮⋮ Закреплённый фрагмент</span><button onClick={onClose} aria-label="Открепить фрагмент">Открепить ×</button>
+    </div><div className="pinned-content">{error ? <span>Не удалось обновить фрагмент</span> : image ? <img src={image} alt="Закреплённая область листа" draggable={false}/> : <span>Подготовка фрагмента…</span>}</div><div className="pin-resize" role="button" aria-label="Изменить размер закреплённого фрагмента" title="Изменить размер" onPointerDown={e => { const bounds = panel.current?.getBoundingClientRect(); if (!bounds) return; e.stopPropagation(); onRaise(); sizing.current = {pointerId:e.pointerId,x:e.clientX,y:e.clientY,width:bounds.width,height:bounds.height}; e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={e => { const d = sizing.current; if (d?.pointerId !== e.pointerId) return; setSize({width:Math.max(120,Math.min(window.innerWidth-position.x,d.width+e.clientX-d.x)),height:Math.max(70,Math.min(window.innerHeight-position.y,d.height+e.clientY-d.y))}); }} onPointerUp={e => { if (sizing.current?.pointerId === e.pointerId) { sizing.current = null; e.currentTarget.releasePointerCapture(e.pointerId); } }} onPointerCancel={() => { sizing.current = null; }}/>
+  </aside>;
+}
+type EditorProps = { board: Board; onPagesChange: (boardId: string, pages: Page[]) => void; shared?: Collaboration; shareLink?: string; importRef?: React.RefObject<HTMLInputElement | null> };
+function Editor({ board, onPagesChange, shared, shareLink, importRef }: EditorProps) {
   const [state, dispatchRaw] = useReducer(reducer, board.pages, pages => ({ pages, current: pages[0].id, past: [], future: [] }));
   const stateRef = useRef(state); stateRef.current = state;
   const [, refreshHistory] = useState(0);
@@ -264,7 +396,7 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
     if (action.type === 'import') action = { ...action, pages: action.pages.map(p => ({ ...p, strokes: p.strokes.map(s => ({ ...s, id: s.id || id() })) })) };
     const before = stateRef.current; const after = reducer(before, action); stateRef.current = after;
     dispatchRaw(action);
-    if (before.pages !== after.pages) shared.apply(before.pages, after.pages);
+    if (before.pages !== after.pages) shared.apply(before.pages, after.pages, action.type === 'extend');
   };
   useEffect(() => {
     if (!shared) return;
@@ -276,14 +408,21 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
     return () => { shared.doc.off('update', update); shared.undo.off('stack-item-added', historyChanged); shared.undo.off('stack-item-popped', historyChanged); shared.undo.off('stack-cleared', historyChanged); };
   }, [shared]);
   const page = state.pages.find(p => p.id === state.current)!;
+  const continuous = state.pages[0]?.layout === 'continuous';
   const [tool, setTool] = useState<Tool>('pen');
+  const [stylusOnly, setStylusOnly] = useState(() => { try { return isAndroid && localStorage.getItem('onlineboard-stylus-only') === '1'; } catch { return false; } });
+  useEffect(() => { if (isAndroid) { try { localStorage.setItem('onlineboard-stylus-only', stylusOnly ? '1' : '0'); } catch { /* The setting can still be used for this session. */ } } }, [stylusOnly]);
   const [graphOpen, setGraphOpen] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null); const selectionRef = useRef(selection); selectionRef.current = selection;
+  const [pins, setPins] = useState<Pin[]>([]);
+  useEffect(() => { setPins(previous => { const remaining = previous.filter(pin => state.pages.some(p => p.id === pin.area.pageId)); return remaining.length === previous.length ? previous : remaining; }); }, [state.pages]);
   const [aiUseSelection, setAiUseSelection] = useState(true);
   useEffect(() => { if (selection && !state.pages.some(p => p.id === selection.pageId)) setSelection(null); }, [selection, state.pages]);
   const [zoom, setZoom] = useState(100); const [zoomLocked, setZoomLocked] = useState(false);
   const changeZoom = (next: number) => { if (!zoomLocked) setZoom(Math.min(250, Math.max(50, next))); };
   const [aiEnabled, setAiEnabled] = useState(false); const [aiModes, setAiModes] = useState<AiMode[]>([]); const [aiMode, setAiMode] = useState('review'); const [aiQuestion, setAiQuestion] = useState(''); const [aiAvailable, setAiAvailable] = useState(false); const [aiStatus, setAiStatus] = useState(''); const [aiToken, setAiToken] = useState(''); const [aiBusy, setAiBusy] = useState(false); const [aiError, setAiError] = useState(''); const [reviews, setReviews] = useState<PageReview[]>([]); const aiAbort = useRef<AbortController | null>(null);
+  const [chat, setChat] = useState<ChatMessage[]>([]); const [pendingQuestion, setPendingQuestion] = useState(''); const chatRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight; }, [chat, pendingQuestion, aiMode, aiEnabled]);
   useEffect(() => () => aiAbort.current?.abort(), []);
   useEffect(() => {
     if (!aiEnabled) return;
@@ -291,20 +430,25 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
     fetch('/api/ai/status', { signal: controller.signal, cache: 'no-store' }).then(response => { if (!response.ok) throw new Error(); return response.json(); }).then(data => {
       if (!Array.isArray(data.modes) || !data.modes.length) throw new Error();
       setAiModes(data.modes); setAiMode(current => data.modes.some((mode: AiMode) => mode.id === current) ? current : data.modes[0].id);
-      setAiAvailable(data.enabled === true); setAiStatus(data.enabled ? '' : 'Codex отключён на сервере. Инструкция по включению — в README.');
+      setAiAvailable(data.enabled === true); setAiStatus(data.enabled ? '' : 'Codex отключён на сервере. Перезапустите сервер с CODEX_REVIEW_ENABLED=1 и CODEX_REVIEW_TOKEN длиной не менее 24 байт, как описано в README.');
     }).catch(() => { if (!controller.signal.aborted) setAiStatus('Сервер ИИ недоступен. Запустите Node.js-сервер доски.'); });
     return () => controller.abort();
   }, [aiEnabled]);
-  const [color, setColor] = useState(colors[0]); const [width, setWidth] = useState(5); const [notice, setNotice] = useState('');
-  const fileRef = useRef<HTMLInputElement>(null); const imageRef = useRef<HTMLInputElement>(null); const bottomRef = useRef<HTMLDivElement>(null);
+  const [color, setColor] = useState(colors[0]); const [highlighterColor, setHighlighterColor] = useState(highlighterColors[0]); const [width, setWidth] = useState(5); const [notice, setNotice] = useState('');
+  const localFileRef = useRef<HTMLInputElement>(null); const fileRef = importRef ?? localFileRef; const imageRef = useRef<HTMLInputElement>(null); const bottomRef = useRef<HTMLDivElement>(null);
   const notify = (message: string) => { setNotice(message); window.setTimeout(() => setNotice(''), 3500); };
+  useEffect(() => {
+    if (!continuous || !bottomRef.current) return;
+    let triggered = false; const observer = new IntersectionObserver(entries => { if (!triggered && entries.some(entry => entry.isIntersecting)) { triggered = true; observer.disconnect(); dispatch({ type: 'extend' }); } }, { rootMargin: '200px' });
+    observer.observe(bottomRef.current); return () => observer.disconnect();
+  }, [continuous, state.pages.length]);
   useEffect(() => { if (!shared) onPagesChange(board.id, state.pages); }, [board.id, state.pages, onPagesChange, shared]);
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.code === 'KeyZ' || event.key.toLowerCase() === 'z')) { event.preventDefault(); dispatch({ type: event.shiftKey ? 'redo' : 'undo' }); }
       else if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.code === 'KeyY' || event.key.toLowerCase() === 'y')) { event.preventDefault(); dispatch({ type: 'redo' }); }
-      else if (!event.ctrlKey && !event.metaKey && !event.altKey) { if (event.key.toLowerCase() === 'p') setTool('pen'); if (event.key.toLowerCase() === 'e') setTool('eraser'); if (event.key.toLowerCase() === 't') setTool('text'); }
+      else if (!event.ctrlKey && !event.metaKey && !event.altKey) { if (event.key.toLowerCase() === 'p') setTool('pen'); if (event.code === 'KeyH') setTool('highlighter'); if (event.key.toLowerCase() === 'e') setTool('eraser'); if (event.key.toLowerCase() === 't') setTool('text'); }
     };
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
   });
@@ -314,19 +458,43 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
     if (mode.question && !aiQuestion.trim()) { setAiError('Введите вопрос по листу.'); return; }
     const current = stateRef.current.pages.find(p => p.id === stateRef.current.current); if (!current) return;
     const area = aiUseSelection && selection?.pageId === current.id ? selection : null;
-    const fingerprint = JSON.stringify(current); const controller = new AbortController(); aiAbort.current = controller; setAiBusy(true); setAiError('');
+    const fingerprint = JSON.stringify(current); const question = aiQuestion.trim(); const history = mode.question ? chat.slice(-10) : []; const controller = new AbortController(); aiAbort.current = controller; setAiBusy(true); setAiError(''); if (mode.question) setPendingQuestion(question);
     try {
       const fullCanvas = await paintPage(current); const canvas = area ? cropSelection(fullCanvas, area) : fullCanvas;
-      const response = await fetch('/api/ai/review', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${aiToken.trim()}` }, body: JSON.stringify({ image: canvas.toDataURL('image/png'), mode: mode.id, question: mode.question ? aiQuestion.trim() : undefined }), signal: controller.signal });
+      const response = await fetch('/api/ai/review', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${aiToken.trim()}` }, body: JSON.stringify({ image: canvas.toDataURL('image/png'), mode: mode.id, question: mode.question ? question : undefined, history: mode.question ? history : undefined }), signal: controller.signal });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || 'Не удалось выполнить проверку.');
       const latest = stateRef.current.pages.find(p => p.id === current.id);
       if (!latest || JSON.stringify(latest) !== fingerprint) { setAiError('Лист изменился во время проверки. Запустите её ещё раз.'); return; }
       if (area && JSON.stringify(selectionRef.current) !== JSON.stringify(area)) { setAiError('Выделение изменилось во время проверки. Запустите её ещё раз.'); return; }
-      if (typeof result.summary !== 'string' || !Array.isArray(result.findings)) throw new Error('Получен некорректный ответ сервера.');
-      setReviews(previous => [...previous.filter(r => r.pageId !== current.id), { pageId: current.id, fingerprint, scope: area, modeLabel: `${mode.label} · ${area ? 'выделенная область' : 'весь лист'}`, summary: result.summary, findings: area ? result.findings.map((finding: ReviewFinding) => mapSelectionFinding(finding, area, WIDTH, HEIGHT)) : result.findings }]);
+      if (typeof result.summary !== 'string' || !result.summary.trim() || !Array.isArray(result.findings)) throw new Error('Получен некорректный ответ сервера.');
+      if (mode.question) { setChat(previous => [...previous, { role: 'user', content: question }, { role: 'assistant', content: result.summary }]); setAiQuestion(''); }
+      else setReviews(previous => [...previous.filter(r => r.pageId !== current.id), { pageId: current.id, fingerprint, scope: area, modeLabel: `${mode.label} · ${area ? 'выделенная область' : 'весь лист'}`, summary: result.summary, findings: area ? result.findings.map((finding: ReviewFinding) => mapSelectionFinding(finding, area, WIDTH, HEIGHT)) : result.findings }]);
     } catch (error) { if (!controller.signal.aborted) setAiError(error instanceof Error ? error.message : 'Не удалось выполнить проверку.'); }
-    finally { if (aiAbort.current === controller) { aiAbort.current = null; setAiBusy(false); } }
+    finally { if (aiAbort.current === controller) { aiAbort.current = null; setAiBusy(false); setPendingQuestion(''); } }
+  }
+  function editSelection(operation: 'duplicate' | 'delete' | 'resize', requestedFactor = 1, originalArea?: Selection) {
+    const area = selectionRef.current; const current = area && stateRef.current.pages.find(p => p.id === area.pageId); if (!area || !current || (originalArea && JSON.stringify(originalArea) !== JSON.stringify(area))) return;
+    const boxInside = (x: number, y: number, w: number, h: number) => [{x,y},{x:x+w,y},{x,y:y+h},{x:x+w,y:y+h}].every(p => containsPoint(area, p));
+    const strokes = current.strokes.filter(stroke => stroke.points.every(p => containsPoint(area, p)));
+    const objects = (current.objects ?? []).filter(o => boxInside(o.x, o.y, o.width, o.height));
+    const texts = current.texts.filter(t => boxInside(t.x, t.y, TEXT_WIDTH * (t.scale ?? 1), textHeight(t)));
+    if (!strokes.length && !objects.length && !texts.length) { notify('В выделении нет объектов целиком'); return; }
+    const selectedStrokes = new Set(strokes), selectedObjects = new Set(objects), selectedTexts = new Set(texts);
+    if (operation === 'delete') { dispatch({type:'change', page:{...current, strokes:current.strokes.filter(s => !selectedStrokes.has(s)), objects:(current.objects ?? []).filter(o => !selectedObjects.has(o)), texts:current.texts.filter(t => !selectedTexts.has(t))}}); setSelection(null); return; }
+    if (operation === 'duplicate') {
+      const dx = Math.min(30, WIDTH - area.x - area.width), dy = Math.min(30, HEIGHT - area.y - area.height);
+      if (dx === 0 && dy === 0) { notify('Нет места для копии у края листа'); return; }
+      dispatch({type:'change',page:{...current, strokes:[...current.strokes,...strokes.map(s => ({...s,id:id(),points:s.points.map(p => ({x:p.x+dx,y:p.y+dy}))}))], objects:[...(current.objects ?? []),...objects.map(o => ({...o,id:id(),x:o.x+dx,y:o.y+dy}))], texts:[...current.texts,...texts.map(t => ({...t,id:id(),x:t.x+dx,y:t.y+dy}))]}});
+      setSelection({...area,x:area.x+dx,y:area.y+dy,polygon:area.polygon?.map(p=>({x:p.x+dx,y:p.y+dy}))}); return;
+    }
+    const minFactor = Math.max(4 / Math.min(area.width, area.height), ...texts.map(t => 0.1 / (t.scale ?? 1)));
+    const maxFactor = Math.min((WIDTH-area.x)/area.width, (HEIGHT-area.y)/area.height, ...texts.map(t => 3/(t.scale ?? 1)));
+    const factor = Math.max(minFactor, Math.min(requestedFactor, maxFactor));
+    if (!Number.isFinite(factor) || minFactor > maxFactor || Math.abs(factor - 1) < 0.001) { notify('Достигнут предел размера'); return; }
+    const point = (p: Point) => ({x:area.x+(p.x-area.x)*factor,y:area.y+(p.y-area.y)*factor});
+    dispatch({type:'change',page:{...current, strokes:current.strokes.map(s => selectedStrokes.has(s) ? {...s,width:s.width*factor,points:s.points.map(point)} : s), objects:(current.objects ?? []).map(o => selectedObjects.has(o) ? {...o,...point(o),width:o.width*factor,height:o.height*factor,strokeWidth:o.strokeWidth*factor} : o), texts:current.texts.map(t => selectedTexts.has(t) ? {...t,...point(t),scale:(t.scale ?? 1)*factor} : t)}});
+    setSelection({...area,width:area.width*factor,height:area.height*factor,polygon:area.polygon?.map(point)});
   }
   async function selectionImage(): Promise<Blob> {
     const area = selectionRef.current; const selectedPage = area && stateRef.current.pages.find(p => p.id === area.pageId);
@@ -345,16 +513,17 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
     catch { notify('Не удалось сохранить область'); }
   }
   function reviewMatches(r: PageReview, p: Page) { return r.pageId === p.id && r.fingerprint === JSON.stringify(p) && (!r.scope || JSON.stringify(r.scope) === JSON.stringify(selection)); }
-  function toggleAi() { if (aiEnabled) { aiAbort.current?.abort(); aiAbort.current = null; setAiBusy(false); setAiError(''); } setAiEnabled(!aiEnabled); }
+  function toggleAi() { if (aiEnabled) { aiAbort.current?.abort(); aiAbort.current = null; setAiBusy(false); setPendingQuestion(''); setAiError(''); } setAiEnabled(!aiEnabled); }
   async function exportPdf() {
     try {
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
       for (const [index, p] of state.pages.entries()) { if (index) pdf.addPage('a4', 'portrait'); const image = await paintPage(p); pdf.addImage(image.toDataURL('image/png'), 'PNG', 0, 0, 210, 297); }
-      pdf.save(`${board.name.replace(/[\\/:*?"<>|]/g, '_')}.pdf`); notify('PDF скачан');
+      const name = `${board.name.replace(/[\\/:*?"<>|]/g, '_')}.pdf`; if (isAndroid) await shareFile(name, pdf.output('blob')); else pdf.save(name); notify('PDF подготовлен');
     } catch { notify('Не удалось создать PDF'); }
   }
-  function exportJson() {
+  async function exportJson() {
     const blob = new Blob([JSON.stringify(documentData(state.pages), null, 2)], { type: 'application/json' });
+    if (isAndroid) { try { await shareFile('board.json', blob); } catch { notify('Не удалось передать файл'); } return; }
     const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'доска.json'; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   async function importJson(event: React.ChangeEvent<HTMLInputElement>) {
@@ -388,7 +557,7 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
       const text = clipboard.getData('text/plain');
       if (text) {
         event.preventDefault();
-        const block: TextBlock = { id: id(), x: 40, y: 40, text: text.replace(/\r\n?/g, '\n'), color };
+        const block: TextBlock = { id: id(), x: 40, y: 40, text: text.replace(/\r\n?/g, '\n'), color, ...(isLatex(text) ? { kind: 'latex' as const } : {}) };
         dispatch({ type: 'change', page: { ...page, texts: [...page.texts, block] } });
       }
     };
@@ -396,28 +565,31 @@ function Editor({ board, onPagesChange, shared, shareLink }: EditorProps) {
   }, [page, color]);
   function clear() { if ((page.strokes.length || page.texts.length || page.objects?.length) && window.confirm('Очистить активный лист?')) dispatch({ type: 'change', page: { ...page, strokes: [], texts: [], objects: [] } }); }
   return <>
-    <div className="editor-heading"><div><div className="eyebrow">ВАШЕ ПРОСТРАНСТВО</div><h1>{board.name} <span>✳</span></h1><p>Листы расположены друг за другом — прокрутите вниз.</p>{shareLink && <p>Общая доска · <button className="copy-link" onClick={() => { navigator.clipboard?.writeText(shareLink).then(() => notify('Ссылка скопирована')).catch(() => window.prompt('Ссылка для совместной работы:', shareLink)); if (!navigator.clipboard) window.prompt('Ссылка для совместной работы:', shareLink); }}>Скопировать ссылку</button></p>}</div><button className="export" onClick={exportPdf}><Download size={17}/> Экспорт в PDF</button></div>
+    <div className="editor-heading"><div><div className="eyebrow">ВАШЕ ПРОСТРАНСТВО</div><h1>{board.name} <span>✳</span></h1><p>{continuous ? "Непрерывное полотно — прокручивайте вниз." : "Листы расположены друг за другом — прокрутите вниз."}</p>{shareLink && <p>Общая доска · <button className="copy-link" onClick={() => { navigator.clipboard?.writeText(shareLink).then(() => notify('Ссылка скопирована')).catch(() => window.prompt('Ссылка для совместной работы:', shareLink)); if (!navigator.clipboard) window.prompt('Ссылка для совместной работы:', shareLink); }}>Скопировать ссылку</button></p>}</div><button className="export" onClick={exportPdf}><Download size={17}/> Экспорт в PDF</button></div>
+    <div className="ruling-control"><label htmlFor="sheet-ruling">Линовка всех листов</label><select id="sheet-ruling" value={state.pages.every(p => (p.ruling ?? 'dots') === (state.pages[0].ruling ?? 'dots')) ? (state.pages[0].ruling ?? 'dots') : 'mixed'} onChange={event => dispatch({ type: 'ruling', ruling: event.target.value as Ruling })}><option value="mixed" disabled>Разная</option><option value="blank">Чистый лист</option><option value="grid">В клетку</option><option value="dots">В точку</option><option value="lines">В линейку</option></select></div>
     <div className="editor" style={{ '--zoom-factor': zoom / 100 } as React.CSSProperties}><aside className="toolbar" aria-label="Инструменты рисования">
       <button className={'tool ' + (tool === 'select' ? 'active' : '')} onClick={() => setTool('select')} title="Выбрать и переместить объект" aria-label="Выбрать объект" aria-pressed={tool === 'select'}><SelectIcon size={21}/></button>
       <button className={'tool ' + (tool === 'area' ? 'active' : '')} onClick={() => setTool('area')} title="Выделить область" aria-label="Выделить область" aria-pressed={tool === 'area'}><Scan size={21}/></button>
       <button className={'tool ' + (tool === 'lasso' ? 'active' : '')} onClick={() => setTool('lasso')} title="Выделить произвольную область" aria-label="Выделить произвольную область" aria-pressed={tool === 'lasso'}><LassoSelect size={21}/></button>
       <button className={'tool ' + (tool === 'pen' ? 'active' : '')} onClick={() => setTool('pen')} title="Ручка (P)" aria-label="Ручка" aria-pressed={tool === 'pen'}><PenLine size={21}/></button>
+      <button className={'tool ' + (tool === 'highlighter' ? 'active' : '')} onClick={() => setTool('highlighter')} title="Текстовыделитель (H)" aria-label="Текстовыделитель" aria-pressed={tool === 'highlighter'}><Highlighter size={21}/></button>
       <button className={'tool ' + (tool === 'eraser' ? 'active' : '')} onClick={() => setTool('eraser')} title="Ластик (E)" aria-label="Ластик" aria-pressed={tool === 'eraser'}><Eraser size={21}/></button>
       <button className={'tool ' + (tool === 'line' ? 'active' : '')} onClick={() => setTool('line')} title="Линия" aria-label="Линия" aria-pressed={tool === 'line'}><Minus size={21}/></button>
       <button className={'tool ' + (tool === 'rect' ? 'active' : '')} onClick={() => setTool('rect')} title="Прямоугольник" aria-label="Прямоугольник" aria-pressed={tool === 'rect'}><Square size={21}/></button>
       <button className={'tool ' + (tool === 'ellipse' ? 'active' : '')} onClick={() => setTool('ellipse')} title="Эллипс" aria-label="Эллипс" aria-pressed={tool === 'ellipse'}><Circle size={21}/></button>
       <button className="tool" onClick={() => setGraphOpen(true)} title="Построить график" aria-label="Построить график"><ChartNoAxesCombined size={21}/></button>
       <button className="tool" onClick={() => imageRef.current?.click()} title="Вставить изображение" aria-label="Вставить изображение"><ImagePlus size={21}/></button><input ref={imageRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={insertImage}/>
+      <button className={'tool ' + (tool === 'formula' ? 'active' : '')} onClick={() => setTool('formula')} title="Формула LaTeX" aria-label="Формула LaTeX" aria-pressed={tool === 'formula'}><Sigma size={21}/></button>
       <button className={'tool ' + (tool === 'text' ? 'active' : '')} onClick={() => setTool('text')} title="Текст (T)" aria-label="Текст" aria-pressed={tool === 'text'}><Type size={21}/></button><div className="tool-divider"/>
       <button className="tool" onClick={() => dispatch({ type: 'undo' })} disabled={shared ? !shared.undo.canUndo() : !state.past.length} title="Отменить (Ctrl+Z)" aria-label="Отменить"><Undo2 size={20}/></button><button className="tool" onClick={() => dispatch({ type: 'redo' })} disabled={shared ? !shared.undo.canRedo() : !state.future.length} title="Повторить (Ctrl+Shift+Z)" aria-label="Повторить"><Redo2 size={20}/></button><div className="tool-divider"/>
-      <button className={"tool " + (aiEnabled ? "active" : "")} onClick={toggleAi} aria-label={aiEnabled ? "Выключить режим ИИ" : "Включить режим ИИ"} title={aiEnabled ? "Выключить режим ИИ" : "Включить режим ИИ"} aria-pressed={aiEnabled}><Sparkles size={20}/></button>
+      {!isAndroid && <button className={"tool " + (aiEnabled ? "active" : "")} onClick={toggleAi} aria-label={aiEnabled ? "Выключить режим ИИ" : "Включить режим ИИ"} title={aiEnabled ? "Выключить режим ИИ" : "Включить режим ИИ"} aria-pressed={aiEnabled}><Sparkles size={20}/></button>}
       <button className="tool fullscreen-pdf" onClick={exportPdf} title="Экспорт в PDF" aria-label="Экспорт в PDF"><Download size={20}/></button>
       <button className="tool delete" onClick={clear} disabled={!page.strokes.length && !page.texts.length && !page.objects?.length} title="Очистить активный лист" aria-label="Очистить активный лист"><Trash2 size={20}/></button></aside>
-      <div className="board-wrap">{aiEnabled && <section className="ai-panel" aria-label="Работа с Codex"><div className="ai-panel-header"><strong>Работа с Codex</strong><button onClick={toggleAi}>Выключить</button></div><p>Codex получит изображение активного листа или выбранной области. Ответы и замечания могут содержать ошибки.</p>{selection?.pageId === page.id ? <label className="ai-scope"><input type="checkbox" checked={aiUseSelection} onChange={event => setAiUseSelection(event.target.checked)} disabled={aiBusy}/> Анализировать только выделенную область</label> : <p>Будет проанализирован весь активный лист. Чтобы выбрать часть, используйте прямоугольное или свободное выделение.</p>}{aiStatus && <p role="status">{aiStatus}</p>}<label>Действие <select value={aiMode} onChange={e => setAiMode(e.target.value)} disabled={!aiModes.length || aiBusy}>{aiModes.map(mode => <option key={mode.id} value={mode.id}>{mode.label}</option>)}</select></label>{aiModes.find(mode => mode.id === aiMode)?.description && <p>{aiModes.find(mode => mode.id === aiMode)?.description}</p>}{aiModes.find(mode => mode.id === aiMode)?.question && <label>Вопрос по листу <textarea value={aiQuestion} onChange={e => setAiQuestion(e.target.value)} maxLength={1000} rows={3} placeholder="Например: объясни второй шаг решения" disabled={aiBusy}/></label>}<label>Токен проверки <input type="password" value={aiToken} onChange={e => setAiToken(e.target.value)} autoComplete="off" placeholder="Токен сервера"/></label><button className="ai-review-button" disabled={aiBusy || !aiAvailable} onClick={reviewPage}>{aiBusy ? 'Codex работает…' : selection?.pageId === page.id && aiUseSelection ? 'Выполнить для выделенной области' : 'Выполнить для активного листа'}</button>{aiError && <p role="alert" className="ai-error">{aiError}</p>}{reviews.filter(r => reviewMatches(r, page)).map(r => <div key={r.pageId} className="ai-results"><strong>{r.modeLabel}</strong><p>{r.summary}</p>{r.findings.length > 0 && <ol>{r.findings.map((f, i) => <li key={i}>{f.message}</li>)}</ol>}</div>)}{reviews.some(r => r.pageId === page.id && !reviewMatches(r, page)) && <p>Лист или выделение изменились после работы Codex. Запустите действие снова.</p>}</section>}<div className="settings"><div className="setting"><span className="setting-label">ЦВЕТ</span><div className="swatches">{colors.map(c => <button key={c} aria-label={`Цвет ${c}`} aria-pressed={color === c} onClick={() => setColor(c)} className={'swatch ' + (color === c ? 'selected' : '')} style={{ '--swatch': c } as React.CSSProperties}><span/></button>)}</div></div><div className="settings-divider"/><div className="setting size-setting"><label className="setting-label" htmlFor="size">ТОЛЩИНА</label><div className="size-control"><span className="size-dot small"/><input id="size" type="range" min="2" max="20" value={width} onChange={e => setWidth(Number(e.target.value))}/><span className="size-dot large"/><span className="size-value">{width} px</span></div></div></div>
-        {state.pages.map((p, index) => <PageView key={p.id} page={p} index={index} count={state.pages.length} selected={p.id === page.id} selection={selection} onSelection={setSelection} review={aiEnabled ? reviews.find(r => reviewMatches(r, p)) : undefined} tool={tool} color={color} width={width} dispatch={dispatch}/>)}
-        <div ref={bottomRef}><button className="add-sheet" onClick={() => { dispatch({ type: 'add' }); window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 50); }}><Plus size={18}/> Добавить лист A4</button></div>
+      <div className={"board-wrap " + (continuous ? "continuous-board" : "")}>{aiEnabled && <section className="ai-panel" aria-label="Работа с Codex"><div className="ai-panel-header"><strong>Работа с Codex</strong><button onClick={toggleAi}>Выключить</button></div><p>Codex получит изображение активного листа или выбранной области. Ответы и замечания могут содержать ошибки.</p>{selection?.pageId === page.id ? <label className="ai-scope"><input type="checkbox" checked={aiUseSelection} onChange={event => setAiUseSelection(event.target.checked)} disabled={aiBusy}/> Анализировать только выделенную область</label> : <p>Будет проанализирован весь активный лист. Чтобы выбрать часть, используйте прямоугольное или свободное выделение.</p>}{aiStatus && <p role="status">{aiStatus}</p>}<div className="ai-tabs" role="group" aria-label="Режим Codex"><button type="button" className={aiMode !== 'question' ? 'selected' : ''} disabled={aiBusy || !aiModes.length} onClick={() => { setAiMode('review'); setAiError(''); }}>Проверка и действия</button><button type="button" className={aiMode === 'question' ? 'selected' : ''} disabled={aiBusy || !aiModes.some(mode => mode.id === 'question')} onClick={() => { setAiMode('question'); setAiError(''); }}>Чат</button></div><label>Токен проверки <input type="password" value={aiToken} onChange={e => setAiToken(e.target.value)} autoComplete="off" placeholder="Токен сервера"/></label>{aiMode === 'question' ? <div className="ai-chat"><div className="ai-chat-toolbar"><strong>Диалог с Codex</strong><button type="button" disabled={aiBusy || !chat.length} onClick={() => { setChat([]); setAiError(''); }}>Очистить чат</button></div><div className="ai-chat-messages" ref={chatRef} role="log" aria-label="История чата" aria-live="polite">{!chat.length && !pendingQuestion && <p className="ai-chat-empty">Задайте вопрос о листе или выделенной области.</p>}{chat.map((message, index) => <div key={index} className={'ai-message ' + message.role}><strong>{message.role === 'user' ? 'Вы' : 'Codex'}</strong><p>{message.content}</p></div>)}{pendingQuestion && <><div className="ai-message user"><strong>Вы</strong><p>{pendingQuestion}</p></div><div className="ai-chat-thinking">Codex отвечает…</div></>}</div><form onSubmit={event => { event.preventDefault(); void reviewPage(); }}><label htmlFor="ai-chat-input">Ваш вопрос</label><textarea id="ai-chat-input" value={aiQuestion} onChange={e => setAiQuestion(e.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void reviewPage(); } }} maxLength={1000} rows={3} placeholder="Например: объясни второй шаг решения" disabled={aiBusy}/><div className="ai-chat-send"><small>Enter — отправить · Shift+Enter — новая строка</small><button className="ai-review-button" type="submit" disabled={aiBusy || !aiAvailable || !aiQuestion.trim()}>{aiBusy ? 'Codex работает…' : 'Отправить'}</button></div></form></div> : <><label>Действие <select value={aiMode} onChange={e => setAiMode(e.target.value)} disabled={!aiModes.length || aiBusy}>{aiModes.filter(mode => !mode.question).map(mode => <option key={mode.id} value={mode.id}>{mode.label}</option>)}</select></label>{aiModes.find(mode => mode.id === aiMode)?.description && <p>{aiModes.find(mode => mode.id === aiMode)?.description}</p>}<button className="ai-review-button" disabled={aiBusy || !aiAvailable} onClick={reviewPage}>{aiBusy ? 'Codex работает…' : selection?.pageId === page.id && aiUseSelection ? 'Выполнить для выделенной области' : 'Выполнить для активного листа'}</button></>}{aiError && <p role="alert" className="ai-error">{aiError}</p>}{aiMode !== 'question' && reviews.filter(r => reviewMatches(r, page)).map(r => <div key={r.pageId} className="ai-results"><strong>{r.modeLabel}</strong><p>{r.summary}</p>{r.findings.length > 0 && <ol>{r.findings.map((f, i) => <li key={i}>{f.message}</li>)}</ol>}</div>)}{aiMode !== 'question' && reviews.some(r => r.pageId === page.id && !reviewMatches(r, page)) && <p>Лист или выделение изменились после работы Codex. Запустите действие снова.</p>}</section>}<div className="settings">{isAndroid && <button type="button" className={"stylus-toggle " + (stylusOnly ? "active" : "")} aria-pressed={stylusOnly} onClick={() => setStylusOnly(value => !value)} title="Игнорировать прикосновения к листу"><PenLine size={16}/> Только стилус {stylusOnly ? "вкл." : "выкл."}</button>}<div className="setting"><span className="setting-label">ЦВЕТ</span><div className="swatches">{(tool === 'highlighter' ? highlighterColors : colors).map(c => <button key={c} aria-label={`Цвет ${c}`} aria-pressed={(tool === 'highlighter' ? highlighterColor : color) === c} onClick={() => tool === 'highlighter' ? setHighlighterColor(c) : setColor(c)} className={'swatch ' + ((tool === 'highlighter' ? highlighterColor : color) === c ? 'selected' : '')} style={{ '--swatch': c } as React.CSSProperties}><span/></button>)}</div></div><div className="settings-divider"/><div className="setting size-setting"><label className="setting-label" htmlFor="size">ТОЛЩИНА</label><div className="size-control"><span className="size-dot small"/><input id="size" type="range" min="2" max="20" value={width} onChange={e => setWidth(Number(e.target.value))}/><span className="size-dot large"/><span className="size-value">{tool === 'highlighter' ? width * 5 : width} px</span></div></div></div>
+        {state.pages.map((p, index) => <PageView key={p.id} stylusOnly={stylusOnly} page={p} index={index} count={state.pages.length} selected={p.id === page.id} selection={selection} onSelection={setSelection} onResizeSelection={(area, factor) => editSelection('resize', factor, area)} review={aiEnabled ? reviews.find(r => reviewMatches(r, p)) : undefined} tool={tool} color={tool === 'highlighter' ? highlighterColor : color} width={width} dispatch={dispatch}/>)}
+        <div ref={bottomRef}>{continuous ? <div className="continuous-sentinel" aria-label="Продолжение полотна"/> : <button className="add-sheet" onClick={() => { dispatch({ type: 'add' }); window.setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 50); }}><Plus size={18}/> Добавить лист A4</button>}</div>
         <div className="data-actions"><button onClick={exportJson}><FileJson size={16}/> Скачать JSON</button><button onClick={() => fileRef.current?.click()}><Upload size={16}/> Загрузить JSON</button><input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={importJson}/><span>Для сохранения и обработки данных доски</span></div>
-      </div></div>{selection && <div className="selection-actions" role="group" aria-label="Выделенная область"><span>{selection.pageId === page.id ? "Область выделена" : "Область на другом листе"}</span><button onClick={copySelection} title="Скопировать как PNG"><Copy size={16}/> Скопировать</button><button onClick={downloadSelection} title="Скачать как PNG"><Download size={16}/> Скачать</button><button onClick={() => setSelection(null)}>Снять</button></div>}{graphOpen && <GraphEditor onClose={() => setGraphOpen(false)} onInsert={(src, w, h) => { const target = stateRef.current.current; dispatch({ type: 'insert-object', pageId: target, object: { id: id(), kind: 'image', x: (WIDTH - w) / 2, y: (HEIGHT - h) / 2, width: w, height: h, color: '#000000', strokeWidth: 1, src } }); setTool('select'); setGraphOpen(false); }}/>} {!aiEnabled && <button className="ai-launch" onClick={toggleAi} aria-label="Открыть Codex"><Sparkles size={17}/> Codex</button>}<div className="zoom-controls" role="group" aria-label="Масштаб доски"><button onClick={() => changeZoom(zoom - 25)} disabled={zoomLocked || zoom <= 50} title="Уменьшить" aria-label="Уменьшить"><Minus size={17}/></button><button className="zoom-value" onClick={() => changeZoom(100)} disabled={zoomLocked} title="Вернуть масштаб 100%" aria-label={`Масштаб ${zoom} процентов, вернуть 100 процентов`}>{zoom}%</button><button onClick={() => changeZoom(zoom + 25)} disabled={zoomLocked || zoom >= 250} title="Увеличить" aria-label="Увеличить"><Plus size={17}/></button><span className="zoom-separator"/><button className={zoomLocked ? 'zoom-lock active' : 'zoom-lock'} onClick={() => setZoomLocked(!zoomLocked)} aria-pressed={zoomLocked} aria-label={zoomLocked ? 'Разблокировать масштаб' : 'Зафиксировать масштаб'} title={zoomLocked ? 'Разблокировать масштаб' : 'Зафиксировать масштаб'}>{zoomLocked ? <Lock size={16}/> : <Unlock size={16}/>}</button></div><footer>Создавайте свободно. Всё сохраняется в этом браузере.</footer>{notice && <div className="toast" role="status">{notice}</div>}</>;
+      </div></div>{selection && <div className="selection-actions" role="group" aria-label="Выделенная область"><span>{selection.pageId === page.id ? "Область выделена" : "Область на другом листе"}</span><button onClick={() => setPins(items => [...items, { id: id(), area: selection, offset: (items.length % 6) * 30 }])} title="Закрепить выделенную область наверху">Закрепить</button><button onClick={() => editSelection('duplicate')} title="Создать копии объектов на листе">Дублировать</button><button onClick={() => editSelection('delete')} title="Удалить выделенные объекты">Удалить</button><button onClick={copySelection} title="Скопировать как PNG"><Copy size={16}/> Скопировать</button><button onClick={downloadSelection} title="Скачать как PNG"><Download size={16}/> Скачать</button><button onClick={() => setSelection(null)}>Снять</button></div>}{pins.map(pin => { const pinnedPage = state.pages.find(p => p.id === pin.area.pageId); return pinnedPage ? <PinnedFragment key={pin.id} pin={pin} page={pinnedPage} onClose={() => setPins(items => items.filter(item => item.id !== pin.id))} onRaise={() => setPins(items => { const i = items.findIndex(item => item.id === pin.id); return i < 0 || i === items.length - 1 ? items : [...items.slice(0, i), ...items.slice(i + 1), items[i]]; })}/> : null; })}{graphOpen && <GraphEditor onClose={() => setGraphOpen(false)} onInsert={(src, w, h) => { const target = stateRef.current.current; dispatch({ type: 'insert-object', pageId: target, object: { id: id(), kind: 'image', x: (WIDTH - w) / 2, y: (HEIGHT - h) / 2, width: w, height: h, color: '#000000', strokeWidth: 1, src } }); setTool('select'); setGraphOpen(false); }}/>} {!isAndroid && !aiEnabled && <button className="ai-launch" onClick={toggleAi} aria-label="Открыть Codex"><Sparkles size={17}/> Codex</button>}<div className="zoom-controls" role="group" aria-label="Масштаб доски"><button onClick={() => changeZoom(zoom - 25)} disabled={zoomLocked || zoom <= 50} title="Уменьшить" aria-label="Уменьшить"><Minus size={17}/></button><button className="zoom-value" onClick={() => changeZoom(100)} disabled={zoomLocked} title="Вернуть масштаб 100%" aria-label={`Масштаб ${zoom} процентов, вернуть 100 процентов`}>{zoom}%</button><button onClick={() => changeZoom(zoom + 25)} disabled={zoomLocked || zoom >= 250} title="Увеличить" aria-label="Увеличить"><Plus size={17}/></button><span className="zoom-separator"/><button className={zoomLocked ? 'zoom-lock active' : 'zoom-lock'} onClick={() => setZoomLocked(!zoomLocked)} aria-pressed={zoomLocked} aria-label={zoomLocked ? 'Разблокировать масштаб' : 'Зафиксировать масштаб'} title={zoomLocked ? 'Разблокировать масштаб' : 'Зафиксировать масштаб'}>{zoomLocked ? <Lock size={16}/> : <Unlock size={16}/>}</button></div><footer>Создавайте свободно. Всё сохраняется в этом браузере.</footer>{notice && <div className="toast" role="status">{notice}</div>}</>;
 }
 function SharedBoard({ room, seed, onRemember }: { room: string; seed?: Board; onRemember: (room: string, name: string) => void }) {
   const [collaboration] = useState(() => new Collaboration(room, seed));
@@ -452,9 +624,37 @@ const SHARED_KEY = 'onlineboard-shared-list-v1';
 function readShared(): SharedEntry[] {
   try { const value: unknown = JSON.parse(localStorage.getItem(SHARED_KEY) || '[]'); return Array.isArray(value) ? value.filter(v => v && typeof v.name === 'string' && typeof v.room === 'string' && /^[a-f0-9-]{36}$/.test(v.room)) : []; } catch { return []; }
 }
+function BoardPreview({ board, anchor }: { board: Board; anchor: DOMRect }) {
+  const [image, setImage] = useState('');
+  const [failed, setFailed] = useState(false);
+  const firstPage = board.pages[0];
+  useEffect(() => {
+    let cancelled = false;
+    setImage(''); setFailed(false);
+    paintPage(firstPage).then(source => {
+      if (cancelled) return;
+      const thumbnail = document.createElement('canvas'); thumbnail.width = 220; thumbnail.height = Math.round(220 * HEIGHT / WIDTH);
+      const context = thumbnail.getContext('2d'); if (!context) throw new Error('Canvas unavailable');
+      context.drawImage(source, 0, 0, thumbnail.width, thumbnail.height);
+      setImage(thumbnail.toDataURL('image/png'));
+    }).catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [firstPage]);
+  const width = Math.min(220, window.innerWidth - 16);
+  const left = anchor.right + 8 + width <= window.innerWidth ? anchor.right + 8 : Math.max(8, anchor.left - width - 8);
+  const top = Math.max(8, Math.min(anchor.top, window.innerHeight - Math.min(360, window.innerHeight - 16) - 8));
+  return <div className="board-preview" role="tooltip" style={{ left, top, width }}><strong>{board.name}</strong><span>Первый лист</span>{image ? <img src={image} alt=""/> : <div className="board-preview-loading">{failed ? 'Не удалось загрузить превью' : 'Загрузка…'}</div>}</div>;
+}
 function App() {
   const [boards, setBoards] = useState<Board[]>(readBoards); const [selected, setSelected] = useState(() => boards[0].id); const [saved, setSaved] = useState(true);
+  const boardImportRef = useRef<HTMLInputElement>(null);
+  const [preview, setPreview] = useState<{ id: string; anchor: DOMRect } | null>(null);
+  useEffect(() => { const dismiss = () => setPreview(null); window.addEventListener('scroll', dismiss, true); window.addEventListener('resize', dismiss); return () => { window.removeEventListener('scroll', dismiss, true); window.removeEventListener('resize', dismiss); }; }, []);
   const [sharedBoards, setSharedBoards] = useState<SharedEntry[]>(readShared);
+  const [boardForm, setBoardForm] = useState<'create' | 'rename' | null>(null);
+  const [boardName, setBoardName] = useState('');
+  const [boardLayout, setBoardLayout] = useState<'pages' | 'continuous'>('pages');
+  const [boardSearch, setBoardSearch] = useState('');
   const rememberShared = useCallback((room: string, name: string) => setSharedBoards(items => items.some(item => item.room === room) ? items : [...items, { room, name }]), []);
   useEffect(() => { try { localStorage.setItem(SHARED_KEY, JSON.stringify(sharedBoards)); } catch { /* Local board list may be unavailable. */ } }, [sharedBoards]);
   const [fullscreen, setFullscreen] = useState(false);
@@ -481,14 +681,24 @@ function App() {
   const board = boards.find(b => b.id === selected) ?? boards[0];
   useEffect(() => { try { localStorage.setItem(BOARDS_KEY, JSON.stringify(boards)); setSaved(true); } catch { setSaved(false); } }, [boards]);
   const onPagesChange = useCallback((boardId: string, pages: Page[]) => { setBoards(items => items.map(b => b.id === boardId && b.pages !== pages ? { ...b, pages } : b)); }, []);
-  function addBoard() { const name = window.prompt('Название новой доски:', `Доска ${boards.length + 1}`)?.trim(); if (!name) return; const next = { id: id(), name, pages: [newPage()] }; setBoards(b => [...b, next]); setSelected(next.id); window.scrollTo({ top: 0 }); }
+  function startCreate() { setBoardName(''); setBoardLayout('pages'); setBoardForm('create'); }
+  function saveBoardName(event: React.FormEvent) { event.preventDefault(); const name = boardName.trim(); if (!name) return; if (boardForm === 'create') { const next: Board = { id: id(), name, pages: [{ ...newPage(), ...(boardLayout === 'continuous' ? { layout: 'continuous' as const } : {}) }] }; setBoards(items => [...items, next]); setSelected(next.id); setBoardSearch(''); } else if (boardForm === 'rename') { setBoards(items => items.map(item => item.id === board.id ? { ...item, name } : item)); } setBoardForm(null); setBoardName(''); }
+  async function connectServer() { const value = window.prompt('Адрес сервера или ссылка на общую доску (http:// или https://):'); if (!value) return; try { const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol)) throw new Error(); await Browser.open({ url: url.href }); } catch { window.alert('Введите корректный адрес сервера, например http://192.168.1.10:3000'); } }
   function shareBoard() { const room = roomId(); rememberShared(room, board.name); const url = new URL(location.href); url.search = ''; url.hash = ''; url.searchParams.set('room', room); history.pushState(null, '', url); setSharedSession({ room, seed: board }); }
   function openShared(room: string) { const url = new URL(location.href); url.search = ''; url.hash = ''; url.searchParams.set('room', room); history.pushState(null, '', url); setSharedSession({ room }); }
   function renameShared(entry: SharedEntry) { const name = window.prompt('Название общей доски в вашем списке:', entry.name)?.trim(); if (name) setSharedBoards(items => items.map(item => item.room === entry.room ? { ...item, name } : item)); }
   function forgetShared(entry: SharedEntry) { if (window.confirm(`Убрать «${entry.name}» из списка? Сама доска на сервере сохранится.`)) setSharedBoards(items => items.filter(item => item.room !== entry.room)); }
-  function renameBoard() { const name = window.prompt('Новое название доски:', board.name)?.trim(); if (name) setBoards(items => items.map(b => b.id === board.id ? { ...b, name } : b)); }
+  function renameBoard() { setBoardName(board.name); setBoardForm('rename'); }
   function deleteBoard() { if (boards.length <= 1 || !window.confirm(`Удалить доску «${board.name}» со всеми листами?`)) return; const remaining = boards.filter(b => b.id !== board.id); setBoards(remaining); setSelected(remaining[0].id); window.scrollTo({ top: 0 }); }
   return <div className={"app " + (fullscreen ? "focus-mode" : "")}><button className="fullscreen-toggle" onClick={toggleFullscreen} title={fullscreen ? "Выйти из полноэкранного режима (Esc)" : "Полноэкранный режим"} aria-label={fullscreen ? "Выйти из полноэкранного режима" : "Полноэкранный режим"}>{fullscreen ? <Minimize2 size={20}/> : <Maximize2 size={20}/>}<span>{fullscreen ? "Выйти" : "На весь экран"}</span></button><header className="topbar"><div className="brand"><div className="brand-icon"><span></span><span></span><span></span><span></span></div><strong>доска<span>.</span></strong><div className="divider"/><div className="board-title"><b>Мои доски</b><small>Личное пространство</small></div></div><span className={'save-status ' + (saved ? '' : 'error')}><Check size={14}/>{saved ? 'Сохранено локально' : 'Не удалось сохранить'}</span></header>
-    <main className="workspace">{sharedSession ? <SharedBoard key={sharedSession.room} room={sharedSession.room} seed={sharedSession.seed} onRemember={rememberShared}/> : <><div className="boards-panel"><label htmlFor="board-select">ДОСКА</label><select id="board-select" value={board.id} onChange={event => { setSelected(event.target.value); window.scrollTo({ top: 0 }); }}>{boards.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select><button onClick={addBoard}><Plus size={16}/> Новая доска</button><button onClick={shareBoard}>Открыть совместный доступ</button><button onClick={renameBoard}>Переименовать</button><button onClick={deleteBoard} disabled={boards.length === 1}>Удалить</button></div>{sharedBoards.length > 0 && <section className="shared-list" aria-label="Совместные доски"><h2>Совместные доски</h2>{sharedBoards.map(entry => <div className="shared-item" key={entry.room}><button className="shared-open" onClick={() => openShared(entry.room)}>{entry.name}</button><button onClick={() => renameShared(entry)} aria-label={`Переименовать ${entry.name} в списке`}>Переименовать</button><button onClick={() => forgetShared(entry)} aria-label={`Убрать ${entry.name} из списка`}>Убрать</button></div>)}</section>}<Editor key={board.id} board={board} onPagesChange={onPagesChange}/></>}</main></div>;
+    <main className="workspace">{sharedSession ? <SharedBoard key={sharedSession.room} room={sharedSession.room} seed={sharedSession.seed} onRemember={rememberShared}/> : <><section className="board-library" aria-label="Мои доски">
+      <div className="library-header"><div><span className="library-kicker">ВАШЕ ПРОСТРАНСТВО</span><h2>Мои доски <span>{boards.length}</span></h2><p>Выберите доску или создайте новую</p></div><div className="library-primary-actions"><button className="library-import" onClick={() => boardImportRef.current?.click()} title="Загрузить JSON в выбранную доску"><Upload size={17}/> Загрузить доску</button><button className="library-create" onClick={startCreate}><Plus size={17}/> Новая доска</button></div></div>
+      {boardForm && <form className="board-name-form" onSubmit={saveBoardName} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setBoardForm(null); } }}><label htmlFor="board-name">{boardForm === 'create' ? 'Название новой доски' : 'Название доски'}</label><div><input id="board-name" value={boardName} onChange={event => setBoardName(event.target.value)} placeholder="Например, Математика" maxLength={100} autoFocus required/>{boardForm === 'create' && <label className="board-layout-label" htmlFor="board-layout">Формат<select id="board-layout" value={boardLayout} onChange={event => setBoardLayout(event.target.value as 'pages' | 'continuous')}><option value="pages">Листы A4</option><option value="continuous">Непрерывная вниз</option></select></label>}<button type="submit" disabled={!boardName.trim()}>{boardForm === 'create' ? 'Создать доску' : 'Сохранить'}</button><button type="button" className="form-cancel" onClick={() => setBoardForm(null)}>Отмена</button></div></form>}
+      {boards.length > 5 && <label className="board-search"><span>Поиск доски</span><input value={boardSearch} onChange={event => setBoardSearch(event.target.value)} placeholder="Найти по названию"/></label>}
+      <div className="board-cards">{boards.filter(item => item.name.toLocaleLowerCase().includes(boardSearch.trim().toLocaleLowerCase())).map(item => <button key={item.id} className={'board-card ' + (item.id === board.id ? 'is-active' : '')} aria-pressed={item.id === board.id} onPointerEnter={event => { if (event.pointerType === 'mouse' || (event.pointerType === 'pen' && event.buttons === 0)) setPreview({ id: item.id, anchor: event.currentTarget.getBoundingClientRect() }); }} onPointerLeave={() => setPreview(current => current?.id === item.id ? null : current)} onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setPreview({ id: item.id, anchor: event.currentTarget.getBoundingClientRect() }); }} onBlur={() => setPreview(current => current?.id === item.id ? null : current)} onClick={() => { setSelected(item.id); setBoardForm(null); setPreview(null); }}><span className="board-card-icon" aria-hidden="true"><span/></span><span className="board-card-text"><strong>{item.name}</strong><small>{item.pages.length} {item.pages.length % 10 === 1 && item.pages.length % 100 !== 11 ? 'лист' : item.pages.length % 10 >= 2 && item.pages.length % 10 <= 4 && (item.pages.length % 100 < 12 || item.pages.length % 100 > 14) ? 'листа' : 'листов'}</small></span>{item.id === board.id && <Check size={17} className="board-card-check"/>}</button>)}</div>
+      {preview && (() => { const target = boards.find(item => item.id === preview.id); return target ? <BoardPreview key={target.id} board={target} anchor={preview.anchor}/> : null; })()}
+      {!boards.some(item => item.name.toLocaleLowerCase().includes(boardSearch.trim().toLocaleLowerCase())) && <p className="board-empty">По этому запросу досок нет</p>}
+      <div className="library-actions"><span>Выбрана: <strong>{board.name}</strong></span><div>{isAndroid ? <button onClick={connectServer}>Подключиться к серверу</button> : <button onClick={shareBoard}>Открыть совместный доступ</button>}<button onClick={renameBoard}>Переименовать</button><button className="library-delete" onClick={deleteBoard} disabled={boards.length === 1}>Удалить</button></div></div>
+      </section>{sharedBoards.length > 0 && <section className="shared-list" aria-label="Совместные доски"><h2>Совместные доски</h2>{sharedBoards.map(entry => <div className="shared-item" key={entry.room}><button className="shared-open" onClick={() => openShared(entry.room)}>{entry.name}</button><button onClick={() => renameShared(entry)} aria-label={`Переименовать ${entry.name} в списке`}>Переименовать</button><button onClick={() => forgetShared(entry)} aria-label={`Убрать ${entry.name} из списка`}>Убрать</button></div>)}</section>}<Editor key={board.id} board={board} onPagesChange={onPagesChange} importRef={boardImportRef}/></>}</main></div>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);
