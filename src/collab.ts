@@ -18,6 +18,17 @@ function makePage(page: Page): SharedPage {
   page.texts.forEach(t => texts.set(t.id, t)); (page.objects ?? []).forEach(o => objects.set(o.id, o));
   return result;
 }
+export function encodeBoard(board: Board): Uint8Array {
+  const doc = new Y.Doc();
+  try {
+    doc.transact(() => {
+      doc.getMap<string>('meta').set('name', board.name);
+      const pages = doc.getMap<SharedPage>('pages'), order = doc.getArray<string>('page-order');
+      for (const page of board.pages) { pages.set(page.id, makePage(page)); order.push([page.id]); }
+    });
+    return Y.encodeStateAsUpdate(doc);
+  } finally { doc.destroy(); }
+}
 export class Collaboration {
   readonly doc = new Y.Doc();
   readonly order = this.doc.getArray<string>('page-order');
