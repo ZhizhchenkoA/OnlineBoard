@@ -4,10 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
-    "build": "tsc -b && vite build",
+    "dev": "node scripts/prepare-pyodide.mjs && vite --host 127.0.0.1",
+    "build": "node scripts/prepare-pyodide.mjs && tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "dev:network": "vite --host 0.0.0.0 --port 5173",
+    "dev:network": "node scripts/prepare-pyodide.mjs && vite --host 0.0.0.0 --port 5173",
     "preview:network": "vite preview --host 0.0.0.0 --port 4173",
     "start": "node server/index.mjs"
   },
@@ -22,6 +22,7 @@
     "jspdf": "latest",
     "lucide-react": "latest",
     "mathjax-full": "^3.2.2",
+    "pyodide": "0.27.7",
     "react": "latest",
     "react-dom": "latest",
     "typescript": "latest",
