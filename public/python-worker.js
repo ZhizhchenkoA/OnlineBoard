@@ -12,7 +12,9 @@ self.onmessage = async event => {
   try {
     if (!runtime) {
       importScripts(new URL('pyodide/pyodide.js', base).href);
-      runtime = await loadPyodide({ indexURL: new URL('pyodide/', base).href });
+      const instance = await loadPyodide({ indexURL: new URL('pyodide/', base).href });
+      await instance.loadPackage(['numpy', 'scipy']);
+      runtime = instance;
     }
     runtime.setStdout({ batched: append }); runtime.setStderr({ batched: append });
     runtime.globals.set('__onlineboard_code__', code);
