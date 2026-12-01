@@ -21,7 +21,7 @@ export type Page = { id: string; strokes: Stroke[]; texts: TextBlock[]; objects?
 type DocumentData = { version: 2; format: 'A4'; width: number; height: number; pages: Page[] };
 type Snapshot = { pages: Page[]; current: string };
 type State = Snapshot & { past: Snapshot[]; future: Snapshot[] };
-type Action = { type: 'ruling'; ruling: Ruling } | { type: 'sync'; pages: Page[] } | { type: 'insert-object'; pageId: string; object: BoardObject } | { type: 'change'; page: Page } | { type: 'select'; id: string } | { type: 'add' } | { type: 'delete' } | { type: 'undo' } | { type: 'redo' } | { type: 'import'; pages: Page[] };
+type Action = { type: 'insert-text'; pageId: string; block: TextBlock } | { type: 'finish-text'; pageId: string; blockId: string; text: string; kind?: 'latex' } | { type: 'ruling'; ruling: Ruling } | { type: 'sync'; pages: Page[] } | { type: 'insert-object'; pageId: string; object: BoardObject } | { type: 'change'; page: Page } | { type: 'select'; id: string } | { type: 'add' } | { type: 'delete' } | { type: 'undo' } | { type: 'redo' } | { type: 'import'; pages: Page[] };
 const isAndroid = Capacitor.getPlatform() === 'android';
 async function shareFile(name: string, blob: Blob) {
   const data = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(',')[1]); reader.onerror = reject; reader.readAsDataURL(blob); });
@@ -76,6 +76,16 @@ function reducer(state: State, action: Action): State {
     case 'insert-object': {
       const target = state.pages.find(p => p.id === action.pageId); if (!target) return state;
       const updated = { ...target, objects: [...(target.objects ?? []), action.object] };
+      return commit(state.pages.map(p => p.id === target.id ? updated : p), target.id);
+    }
+    case 'insert-text': {
+      const target = state.pages.find(p => p.id === action.pageId); if (!target) return state;
+      const updated = { ...target, texts: [...target.texts, action.block] };
+      return commit(state.pages.map(p => p.id === target.id ? updated : p), target.id);
+    }
+    case 'finish-text': {
+      const target = state.pages.find(p => p.id === action.pageId); if (!target || !target.texts.some(t => t.id === action.blockId)) return state;
+      const updated = { ...target, texts: target.texts.filter(t => t.id !== action.blockId || action.text.trim()).map(t => t.id === action.blockId ? { ...t, text: action.text, ...(action.kind ? { kind: action.kind } : {}) } : t) };
       return commit(state.pages.map(p => p.id === target.id ? updated : p), target.id);
     }
     case 'change': {
@@ -231,7 +241,7 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
     if (tool === 'rect' || tool === 'ellipse' || tool === 'line') { shapeStart.current = p; event.currentTarget.setPointerCapture(event.pointerId); return; }
     if (tool === 'text' || tool === 'formula') {
       const block: TextBlock = { id: id(), x: Math.min(p.x, WIDTH - TEXT_WIDTH), y: Math.min(p.y, HEIGHT - TEXT_HEIGHT), text: '', color, ...(tool === 'formula' ? { kind: 'latex' as const } : {}) };
-      dispatch({ type: 'change', page: { ...page, texts: [...page.texts, block] } }); return;
+      dispatch({ type: 'insert-text', pageId: page.id, block }); return;
     }
     event.currentTarget.setPointerCapture(event.pointerId);
     const strokeTool = event.pointerType === 'pen' && (event.button === 5 || (event.buttons & 32) !== 0) ? 'eraser' : tool;
@@ -279,7 +289,7 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
     const completed = active.current; active.current = null;
     if (event.type === 'pointercancel') render(pageRef.current); else dispatch({ type: 'change', page: { ...pageRef.current, strokes: [...pageRef.current.strokes, completed] } }); event.currentTarget.releasePointerCapture(event.pointerId);
   }
-  return <section className="page-sheet" aria-label={`Лист ${index + 1}`}>
+  return <section className="page-sheet" data-page-id={page.id} aria-label={`Лист ${index + 1}`}>
     <div className="sheet-heading"><span>ЛИСТ {index + 1} <span className="sheet-count">/ {count}</span></span><button disabled={count === 1} onClick={() => { select(); if (window.confirm('Удалить этот лист со всем содержимым?')) dispatch({ type: 'delete' }); }}><Trash2 size={15}/> Удалить лист</button></div>
     <div onClickCapture={rejectTouchClick} onPointerDownCapture={rejectTouch} onPointerMoveCapture={rejectTouch} onPointerUpCapture={rejectTouch} onPointerCancelCapture={rejectTouch} className={'board ruling-' + (page.ruling ?? 'dots') + ' ' + (selected ? 'board-selected ' : '') + (tool === 'area' || tool === 'lasso' ? 'selection-mode ' : '') + (tool === 'pen' || tool === 'eraser' || tool === 'highlighter' ? 'drawing-over ' : '') + (tool === 'highlighter' ? 'highlight-mode ' : '')}><canvas ref={canvasRef} width={WIDTH} height={HEIGHT} onPointerDown={start} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish} aria-label={`Лист ${index + 1} для рисования`}/>
       {[...(page.objects ?? []), ...(previewObject?.id === 'preview' ? [previewObject] : [])].map(original => {
@@ -323,7 +333,7 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
           onPointerCancel={event => { if (areaResize.current?.pointerId === event.pointerId) { areaResize.current = null; setAreaPreview(null); } }} />;
       })()}
       {review?.findings.map((finding, i) => <div key={i} className="ai-mark" style={{ left: `${finding.x * 100}%`, top: `${finding.y * 100}%`, width: `${finding.width * 100}%`, height: `${finding.height * 100}%` }} title={finding.message}><span>{i + 1}</span></div>)}
-      {page.texts.map(original => { const block = textPreview?.id === original.id ? { ...original, scale: textPreview.scale, x: textPreview.x ?? original.x, y: textPreview.y ?? original.y } : original; return <React.Fragment key={`${block.id}-${block.text}`}>{block.kind === 'latex' && block.text.trim() && editingFormula !== block.id && <FormulaPreview block={block}/>}<textarea className={block.kind === 'latex' ? 'formula-text' : undefined} aria-label={block.kind === 'latex' ? 'Формула LaTeX' : 'Текстовый блок'} defaultValue={block.text} autoFocus={!block.text} placeholder={block.kind === 'latex' ? 'Введите LaTeX, например \\frac{1}{2}' : 'Введите текст…'} style={{ left: `${block.x / WIDTH * 100}%`, top: `${block.y / HEIGHT * 100}%`, height: `${textHeight(block) / HEIGHT * 100}%`, width: `${TEXT_WIDTH * (block.scale ?? 1) / WIDTH * 100}%`, fontSize: `${2.258 * (block.scale ?? 1)}cqw`, padding: `${0.3226 * (block.scale ?? 1)}cqw`, color: block.kind === 'latex' && block.text && editingFormula !== block.id ? 'transparent' : block.color }} onInput={event => { const el = event.currentTarget; const boardHeight = el.parentElement?.clientHeight ?? 0; el.style.height = `${Math.min(boardHeight * (HEIGHT - block.y) / HEIGHT, Math.max(boardHeight * TEXT_HEIGHT * (block.scale ?? 1) / HEIGHT, el.scrollHeight))}px`; }} onFocus={() => { select(); setSelectedText(block.id); setSelectedObject(null); if (block.kind === 'latex') setEditingFormula(block.id); }} onBlur={event => { setEditingFormula(null); const text = event.currentTarget.value; if (text !== block.text || !text.trim()) dispatch({ type: 'change', page: { ...pageRef.current, texts: pageRef.current.texts.map(t => t.id === block.id ? { ...t, text, ...(block.kind === 'latex' || isLatex(text) ? { kind: 'latex' as const } : {}) } : t).filter(t => t.text.trim()) } }); }}/></React.Fragment>; })}
+      {page.texts.map(original => { const block = textPreview?.id === original.id ? { ...original, scale: textPreview.scale, x: textPreview.x ?? original.x, y: textPreview.y ?? original.y } : original; return <React.Fragment key={`${block.id}-${block.text}`}>{block.kind === 'latex' && block.text.trim() && editingFormula !== block.id && <FormulaPreview block={block}/>}<textarea className={block.kind === 'latex' ? 'formula-text' : undefined} aria-label={block.kind === 'latex' ? 'Формула LaTeX' : 'Текстовый блок'} defaultValue={block.text} autoFocus={!block.text} placeholder={block.kind === 'latex' ? 'Введите LaTeX, например \\frac{1}{2}' : 'Введите текст…'} style={{ left: `${block.x / WIDTH * 100}%`, top: `${block.y / HEIGHT * 100}%`, height: `${textHeight(block) / HEIGHT * 100}%`, width: `${TEXT_WIDTH * (block.scale ?? 1) / WIDTH * 100}%`, fontSize: `${2.258 * (block.scale ?? 1)}cqw`, padding: `${0.3226 * (block.scale ?? 1)}cqw`, color: block.kind === 'latex' && block.text && editingFormula !== block.id ? 'transparent' : block.color }} onInput={event => { const el = event.currentTarget; const boardHeight = el.parentElement?.clientHeight ?? 0; el.style.height = `${Math.min(boardHeight * (HEIGHT - block.y) / HEIGHT, Math.max(boardHeight * TEXT_HEIGHT * (block.scale ?? 1) / HEIGHT, el.scrollHeight))}px`; }} onFocus={() => { select(); setSelectedText(block.id); setSelectedObject(null); if (block.kind === 'latex') setEditingFormula(block.id); }} onBlur={event => { setEditingFormula(null); const text = event.currentTarget.value; if (text !== block.text || !text.trim()) dispatch({ type: 'finish-text', pageId: page.id, blockId: block.id, text, ...(block.kind === 'latex' || isLatex(text) ? { kind: 'latex' as const } : {}) }); }}/></React.Fragment>; })}
       {selectedText && tool !== 'area' && tool !== 'lasso' && tool !== 'highlighter' && (() => {
         const original = page.texts.find(t => t.id === selectedText); if (!original) return null;
         const block = textPreview?.id === original.id ? { ...original, x: textPreview.x ?? original.x, y: textPreview.y ?? original.y } : original;
@@ -538,26 +548,41 @@ function Editor({ board, onPagesChange, shared, shareLink, importRef }: EditorPr
   function insertImage(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]; event.target.value = ''; if (file) void addImage(file, page.id);
   }
+  const pasteCount = useRef(0);
   useEffect(() => {
     const paste = (event: ClipboardEvent) => {
       const target = event.target;
       const editing = target instanceof HTMLElement && (target.isContentEditable || target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement);
       const clipboard = event.clipboardData; if (!clipboard) return;
+      const text = clipboard.getData('text/plain');
       const imageItem = Array.from(clipboard.items).find(item => item.kind === 'file' && item.type.startsWith('image/'));
-      if (imageItem && !(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) {
-        const file = imageItem.getAsFile(); if (file) { event.preventDefault(); void addImage(file, page.id); }
+      // Native text paste must reach an active input even when the clipboard also contains an image.
+      if (editing && (text || !(target instanceof HTMLTextAreaElement))) return;
+      if (imageItem && (!text || (tool !== 'text' && tool !== 'formula'))) {
+        const file = imageItem.getAsFile(); if (file) { event.preventDefault(); void addImage(file, stateRef.current.current); }
         return;
       }
-      if (editing) return;
-      const text = clipboard.getData('text/plain');
-      if (text) {
-        event.preventDefault();
-        const block: TextBlock = { id: id(), x: 40, y: 40, text: text.replace(/\r\n?/g, '\n'), color, ...(isLatex(text) ? { kind: 'latex' as const } : {}) };
-        dispatch({ type: 'change', page: { ...page, texts: [...page.texts, block] } });
+      if (editing || !text) return;
+      const current = stateRef.current;
+      const candidates = Array.from(document.querySelectorAll<HTMLElement>('.page-sheet[data-page-id]')).map(sheet => {
+        const canvas = sheet.querySelector('canvas'); const rect = canvas?.getBoundingClientRect();
+        const visibleWidth = rect ? Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0)) : 0;
+        const visibleHeight = rect ? Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0)) : 0;
+        return { id: sheet.dataset.pageId, rect, area: visibleWidth * visibleHeight };
+      }).filter(item => item.area > 0 && current.pages.some(p => p.id === item.id));
+      const visible = candidates.sort((a, b) => b.area - a.area)[0];
+      const targetPage = current.pages.find(p => p.id === visible?.id) ?? current.pages.find(p => p.id === current.current); if (!targetPage) return;
+      let x = 40, y = 40;
+      if (visible?.rect) { const r = visible.rect; const offset = (pasteCount.current++ % 8) * 24;
+        x = Math.max(0, Math.min(WIDTH - TEXT_WIDTH, ((Math.max(r.left, 0) + Math.min(r.right, window.innerWidth)) / 2 - r.left) * WIDTH / r.width - TEXT_WIDTH / 2 + offset));
+        y = Math.max(0, Math.min(HEIGHT - TEXT_HEIGHT, ((Math.max(r.top, 0) + Math.min(r.bottom, window.innerHeight)) / 2 - r.top) * HEIGHT / r.height - TEXT_HEIGHT / 2 + offset));
       }
+      event.preventDefault();
+      const block: TextBlock = { id: id(), x, y, text: text.replace(/\r\n?/g, '\n'), color, ...(tool === 'formula' || isLatex(text) ? { kind: 'latex' as const } : {}) };
+      dispatch({ type: 'insert-text', pageId: targetPage.id, block });
     };
     window.addEventListener('paste', paste); return () => window.removeEventListener('paste', paste);
-  }, [page, color]);
+  }, [page, color, tool]);
   function clear() { if ((page.strokes.length || page.texts.length || page.objects?.length) && window.confirm('Очистить активный лист?')) dispatch({ type: 'change', page: { ...page, strokes: [], texts: [], objects: [] } }); }
   return <>
     <div className="editor-heading"><div><div className="eyebrow">ВАШЕ ПРОСТРАНСТВО</div><h1>{board.name} <span>✳</span></h1><p>Листы расположены друг за другом — прокрутите вниз.</p>{shareLink && <p>Общая доска · <button className="copy-link" onClick={() => { navigator.clipboard?.writeText(shareLink).then(() => notify('Ссылка скопирована')).catch(() => window.prompt('Ссылка для совместной работы:', shareLink)); if (!navigator.clipboard) window.prompt('Ссылка для совместной работы:', shareLink); }}>Скопировать ссылку</button></p>}</div><button className="export" onClick={exportPdf}><Download size={17}/> Экспорт в PDF</button></div>
