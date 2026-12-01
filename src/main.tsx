@@ -240,6 +240,9 @@ function PageView({ page, index, count, selected, tool, color, width, dispatch, 
     if (tool === 'lasso') { lassoPoints.current = [p]; setAreaPreview(null); event.currentTarget.setPointerCapture(event.pointerId); return; }
     if (tool === 'rect' || tool === 'ellipse' || tool === 'line') { shapeStart.current = p; event.currentTarget.setPointerCapture(event.pointerId); return; }
     if (tool === 'text' || tool === 'formula') {
+      // Keep the browser's pointer default action from taking focus back from
+      // the newly mounted, auto-focused editor and immediately deleting it.
+      event.preventDefault();
       const block: TextBlock = { id: id(), x: Math.min(p.x, WIDTH - TEXT_WIDTH), y: Math.min(p.y, HEIGHT - TEXT_HEIGHT), text: '', color, ...(tool === 'formula' ? { kind: 'latex' as const } : {}) };
       dispatch({ type: 'insert-text', pageId: page.id, block }); return;
     }
