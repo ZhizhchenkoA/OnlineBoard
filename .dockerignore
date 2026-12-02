@@ -1,0 +1,14 @@
+.git
+.openai
+.collab-data
+node_modules
+dist
+public/pyodide
+android
+tests
+*.tsbuildinfo
+*.apk
+*.aab
+*.jks
+*.keystore
+.env*

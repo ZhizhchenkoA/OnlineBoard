@@ -1,6 +1,10 @@
 node_modules/
 dist/
 *.tsbuildinfo
+release/*.apk
+release/*.aab
+*.jks
+*.keystore
 
 .collab-data/
 

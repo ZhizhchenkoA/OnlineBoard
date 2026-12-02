@@ -85,3 +85,14 @@ server.on('upgrade', (req, socket, head) => {
 });
 const port = Number(process.env.PORT || 3000); const host = process.env.HOST || '0.0.0.0';
 server.listen(port, host, () => console.log(`Доска: http://localhost:${port} (сервер слушает ${host})`));
+
+process.on('SIGTERM', () => {
+  console.log('Остановка сервера и сохранение общих досок…');
+  const deadline = setTimeout(() => process.exit(1), 8000); deadline.unref();
+  for (const client of wss.clients) client.terminate();
+  server.close(async () => {
+    try { await getPersistence()?.provider?.destroy(); clearTimeout(deadline); process.exit(0); }
+    catch (error) { console.error('Ошибка закрытия хранилища:', error); process.exit(1); }
+  });
+  server.closeAllConnections?.();
+});
